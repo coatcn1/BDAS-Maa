@@ -140,7 +140,7 @@ def test_phase_guards_preserve_dispatch(guard):
     elif guard == "stop":
         backend._phase_closed = True
     elif guard == "uncertain":
-        backend._clock_uncertainty_ms = 2
+        backend._clock_uncertainty_ms = 20.001
     elif guard == "old":
         backend._phase_slot = ("old", 1, .95, 15, 2.95)
     elif guard == "few":
@@ -152,6 +152,23 @@ def test_phase_guards_preserve_dispatch(guard):
     backend._consume_phase_candidate()
     assert calls == []
     assert (backend._phase_slot is not None) is (guard in {"hold", "few", "duplicate", "late"})
+
+
+@pytest.mark.parametrize("uncertainty_ms,applies", [(1.0, True), (1.001, False), (1.3457, False)])
+def test_game_clock_owner_keeps_one_ms_receipt_limit(uncertainty_ms, applies):
+    backend, calls = _phase_backend()
+    backend._clock_uncertainty_ms = uncertainty_ms
+    backend._phase_receipts = deque((*row[:5], uncertainty_ms) for row in backend._phase_receipts)
+    backend.set_visual_phase_guard(True)
+    assert backend.request_future_phase(15, .95, owner="game-clock")
+    backend._consume_phase_candidate()
+    assert bool(calls) is applies
+    diagnostic = backend._phase_receipt_diagnostics[-1]
+    assert diagnostic["owner"] == "game-clock"
+    assert diagnostic["thresholds"]["maximum_clock_uncertainty_ms"] == 1.0
+    if not applies:
+        assert "clock-untrusted" in diagnostic["failed_checks"]
+        assert "invalid-receipt-data" in diagnostic["failed_checks"]
 
 
 def test_fresh_capture_prefetch_is_five_hz_without_wait(monkeypatch):
@@ -491,7 +508,7 @@ def test_waiting_receipt_candidate_revalidates_hard_guards(failure):
     backend._phase_receipts=deque([(i,.9,2,2,.9,.5) for i in range(3)])
     if failure=="stop":backend._phase_closed=True
     elif failure=="invalidate":backend._phase_invalidated_sequence=1
-    elif failure=="clock":backend._clock_uncertainty_ms=1.001
+    elif failure=="clock":backend._clock_uncertainty_ms=20.001
     else:backend._phase_receipts=deque([(i,.9,40.001,40.001,.9,.5) for i in range(3)])
     backend._consume_phase_candidate()
     assert not calls and backend._phase_slot is None

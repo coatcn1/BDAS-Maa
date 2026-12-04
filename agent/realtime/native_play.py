@@ -3629,16 +3629,19 @@ class NativeMinitouchBackend:
                 return
             else:
                 # 稀疏谱面允许跨 1.5 秒收集，但整个时钟误差区间须落在窗口内。
-                recent, tail_age = self._phase_receipt_window(now)
+                owner = self.phase_status_snapshot().owner
+                # 判定反馈独立提供方向证据；视觉锁相仍要求更精确的执行时钟。
+                maximum_clock_uncertainty_ms = 20.0 if owner == "feedback" else 1.0
+                recent, tail_age = self._phase_receipt_window(now, maximum_clock_uncertainty_ms)
                 absolute_median = median([row[2] for row in recent.values()]) if recent else None
                 uncertainty = self._clock_uncertainty_ms
                 failed_checks = []
                 if (self._clock_basis != "probe-midpoint" or uncertainty is None
-                    or not math.isfinite(uncertainty) or not 0 <= uncertainty <= 1.0):
+                    or not math.isfinite(uncertainty) or not 0 <= uncertainty <= maximum_clock_uncertainty_ms):
                     failed_checks.append("clock-untrusted")
                 if any(len(row) != 6 or row[5] is None
                        or not all(math.isfinite(value) for value in (row[1], row[2], row[3], row[5]))
-                       or not 0 <= row[5] <= 1.0 for row in self._phase_receipts):
+                       or not 0 <= row[5] <= maximum_clock_uncertainty_ms for row in self._phase_receipts):
                     failed_checks.append("invalid-receipt-data")
                 if absolute_median is not None and absolute_median > 40.0:
                     failed_checks.append("high-execution-residual")
@@ -3646,12 +3649,13 @@ class NativeMinitouchBackend:
                     failed_checks.append("insufficient-commits")
                 if tail_age is None or tail_age > .5:
                     failed_checks.append("stale-last-commit")
-                diagnostic = {"observed_s": now, "request_sequence": sequence,
+                diagnostic = {"observed_s": now, "request_sequence": sequence, "owner": owner,
                     "window_seconds": 1.5, "unique_commits": len(recent), "tail_age_s": tail_age,
                     "last_commit_age_s": tail_age,
                     "failed_checks": failed_checks,
                     "thresholds": {"minimum_commits": 3, "maximum_last_commit_age_s": .5,
-                                   "maximum_abs_residual_ms": 40.0, "maximum_clock_uncertainty_ms": 1.0},
+                                   "maximum_abs_residual_ms": 40.0,
+                                   "maximum_clock_uncertainty_ms": maximum_clock_uncertainty_ms},
                     "abs_execution_residual_median_ms": absolute_median,
                     "signed_execution_residual_median_ms": median([row[3] for row in recent.values()]) if recent else None,
                     "clock_uncertainty_ms": self._clock_uncertainty_ms}
@@ -3729,9 +3733,9 @@ class NativeMinitouchBackend:
             return 'effect-changed'
         return 'ready' if ready else 'quality-pending'
 
-    def _phase_receipt_window(self, now):
+    def _phase_receipt_window(self, now, maximum_clock_uncertainty_ms=1.0):
         valid = [row for row in self._phase_receipts if len(row) == 6 and row[5] is not None
-                 and math.isfinite(row[5]) and 0 <= row[5] <= 1.0]
+                 and math.isfinite(row[5]) and 0 <= row[5] <= maximum_clock_uncertainty_ms]
         if getattr(self, '_native_clock_trial', False):
             mapped = {row.execution.command_cursor: row for row in self.mapped_execution_commit_snapshot(now)}
             recent = {row[0]: row for row in valid if row[0] in mapped

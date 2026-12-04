@@ -443,6 +443,13 @@ class RealtimePerformanceSettingsGate(CustomAction):
     """Read and adjust note speed on the explicitly selected first settings tab."""
 
     def run(self, context: Context, argv: CustomAction.RunArg) -> bool:
+        return self._run_action(context, argv)
+
+    def run_for_cooperative(self, context, argv, *, capture, transition_errors):
+        """协力把设置检查所用截图同时交回本局转场观察器。"""
+        return self._run_action(context, argv, capture=capture, transition_errors=transition_errors)
+
+    def _run_action(self, context, argv, *, capture=None, transition_errors=()) -> bool:
         params: dict = {}
         run_context = None
         performance_snapshot = None
@@ -461,8 +468,11 @@ class RealtimePerformanceSettingsGate(CustomAction):
                 params,
                 on_expected=capture_snapshot,
                 opening_recording=opening_recording_enabled(argv),
+                capture=capture,
             )
         except Exception as exc:
+            if isinstance(exc, transition_errors):
+                raise
             if context.tasker.stopping:
                 print(
                     "RealtimePerformanceSettingsGate stopped=true",
@@ -501,6 +511,10 @@ class RealtimePerformanceSettingsGate(CustomAction):
                 f"failed={type(exc).__name__}: {exc}",
                 flush=True,
             )
+            if capture is not None:
+                print("CooperativeLive final_cover=not-observed actual_difficulty_verified=true "
+                      "profile_gate=failed input=blocked", flush=True)
+                raise
             return False
 
     def _run(
@@ -510,6 +524,7 @@ class RealtimePerformanceSettingsGate(CustomAction):
         *,
         on_expected: Callable[[PreflightPerformanceSnapshot], None] | None = None,
         opening_recording: bool = False,
+        capture=None,
     ) -> bool:
         global _ACTIVE_SPEED_TARGET
         if context.tasker.stopping:
@@ -528,8 +543,7 @@ class RealtimePerformanceSettingsGate(CustomAction):
                 f"requested={requested_difficulty} effective={difficulty}",
                 flush=True,
             )
-        controller = context.tasker.controller
-        before = controller.post_screencap().wait().get()
+        before = capture() if capture is not None else context.tasker.controller.post_screencap().wait().get()
         before_captured_at = time.monotonic()
         if context.tasker.stopping:
             return True
@@ -628,7 +642,7 @@ class RealtimePerformanceSettingsGate(CustomAction):
                 )
             else:
                 prepare_native_for_settings_gate(
-                    controller=controller,
+                    controller=context.tasker.controller,
                     live_run=current_live_run(),
                     difficulty=difficulty,
                     project_root=PROJECT_ROOT,

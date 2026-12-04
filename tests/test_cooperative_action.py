@@ -522,6 +522,7 @@ def test_member_exit_watch_returns_immediately_on_black_transition():
 def test_member_exit_watch_motion_without_identity_waits_to_timeout(monkeypatch, capsys):
     frame = np.full((720, 1280, 3), 128, dtype=np.uint8)
     flow = _bare_flow()
+    flow._preparation_gates_complete = True
     flow.context = SimpleNamespace(tasker=SimpleNamespace(stopping=False))
     flow.capture = lambda: frame.copy()
     flow.visible = lambda image, name, threshold=0.9: False
@@ -581,6 +582,8 @@ def test_member_exit_watch_accepts_matching_final_cover_without_black(monkeypatc
     changes = []
     clock = [0.0]
     flow = _bare_flow()
+    flow._preparation_gates_complete = True
+    reset_live_run(mode="cooperative", difficulty="Expert", prepared_for_play=True)
     flow.context = SimpleNamespace(tasker=SimpleNamespace(stopping=False))
     flow.capture = lambda: cover.copy()
     flow.visible = lambda image, name, threshold=0.9: False
@@ -646,7 +649,7 @@ def test_startup_diagnostics_cover_first_ready_click_and_attempt_cleanup(tmp_pat
     flow.settings["diagnostic_trace"] = True
     flow.enter_room = lambda: None
     flow.wait_for_preparation = lambda: None
-    flow.capture = lambda: frame.copy()
+    flow.capture = lambda: np.zeros_like(frame)
     flow.visible = lambda *_args: False
     buttons = iter([(100, 100, 50, 50), None])
     flow.template_box = lambda *_args: next(buttons)
@@ -666,14 +669,6 @@ def test_startup_diagnostics_cover_first_ready_click_and_attempt_cleanup(tmp_pat
     assert summary["startup_policy"] == "final-cover-first"
     assert summary["loading_guard_enabled"] is True
     assert flow._startup_recorder is None
-
-
-def test_startup_diagnostic_playfield_error_is_a_warning(capsys):
-    flow = _bare_flow()
-    flow._startup_recorder = object()
-    flow.playfield_detector = lambda _image: (_ for _ in ()).throw(ValueError("diagnostic failure"))
-    assert flow._startup_playfield_visible(np.zeros((16, 16, 3), dtype=np.uint8)) is None
-    assert "diagnostics_warning=ValueError" in capsys.readouterr().out
 
 
 def test_missed_transition_monitor_jumps_after_confirmed_zero(monkeypatch):
@@ -717,6 +712,7 @@ def test_member_exit_watch_does_not_accept_static_prepare_page_as_playfield(
 ):
     frame = np.full((720, 1280, 3), 128, dtype=np.uint8)
     flow = _bare_flow()
+    flow._preparation_gates_complete = True
     flow.context = SimpleNamespace(tasker=SimpleNamespace(stopping=False))
     flow.capture = lambda: frame.copy()
     flow.visible = lambda image, name, threshold=0.9: False
@@ -770,6 +766,7 @@ def test_member_exit_watch_resets_motion_evidence_between_rounds(monkeypatch):
     black = np.zeros((720, 1280, 3), dtype=np.uint8)
     frames = iter([static, narrow, black, static, narrow])
     flow = _bare_flow()
+    flow._preparation_gates_complete = True
     flow.context = SimpleNamespace(tasker=SimpleNamespace(stopping=False))
     flow.capture = lambda: next(frames).copy()
     flow.visible = lambda image, name, threshold=0.9: False
@@ -815,7 +812,7 @@ def test_ready_up_reuses_verified_preparation_image_without_refresh():
         AssertionError("可信准备页帧包含按钮时不应重复刷新")
     )
     flow.template_box = lambda image, name, threshold: (
-        (100, 200, 80, 40) if image is cached else None
+        (100, 200, 80, 40) if name == "ready_button" and image is cached else None
     )
     flow.watch_ready_delivery_after_click = lambda: "button-gone"
     clicks = []
@@ -833,7 +830,7 @@ def test_ready_up_refreshes_when_cached_image_does_not_contain_button():
     flow.context = SimpleNamespace(tasker=SimpleNamespace(stopping=False))
     flow.capture = lambda: (captures.append(True), fresh)[1]
     flow.template_box = lambda image, name, threshold: (
-        (100, 200, 80, 40) if image is fresh else None
+        (100, 200, 80, 40) if name == "ready_button" and image is fresh else None
     )
     flow.watch_ready_delivery_after_click = lambda: "button-gone"
     clicks = []
@@ -848,6 +845,7 @@ def test_performance_mode_check_returns_reusable_confirmed_image():
     cached = np.zeros((720, 1280, 3), dtype=np.uint8)
     flow = _bare_flow()
     flow.context = SimpleNamespace(tasker=SimpleNamespace(stopping=False))
+    flow.visible = lambda _image, name, *_: name == "ready_button"
     flow.capture = lambda: (_ for _ in ()).throw(
         AssertionError("已有可信准备页帧时不应重复刷新")
     )
@@ -1181,7 +1179,7 @@ def test_cooperative_prepare_falls_back_special_to_effective_expert(monkeypatch)
     reused = []
 
     class DifficultyAction:
-        def run(self, _context, argv):
+        def run_for_cooperative(self, _context, argv, **_kwargs):
             params = json.loads(argv.custom_action_param)
             difficulty_params.append(params)
             reset_live_run(
@@ -1193,7 +1191,7 @@ def test_cooperative_prepare_falls_back_special_to_effective_expert(monkeypatch)
             return True
 
     class PerformanceGate:
-        def run(self, _context, argv):
+        def run_for_cooperative(self, _context, argv, **_kwargs):
             performance_params.append(json.loads(argv.custom_action_param))
             update_live_run(cooperative_prestart_image=cached, cooperative_prestart_captured_at=42.5)
             return True
@@ -1219,6 +1217,7 @@ def test_cooperative_prepare_falls_back_special_to_effective_expert(monkeypatch)
     )[1]
 
     flow._last_capture_timestamp=9.0
+    flow._capture_preparation_page = lambda: cached
     flow.prepare()
     assert flow._last_capture_timestamp==42.5
 

@@ -17,7 +17,7 @@
 |`D:\Documents\workplace\MFAAvalonia`|定制MFA源码，独立分支、提交和验证|
 |用户正式安装目录|默认只读；无明确授权不得部署候选或改配置|
 
-MFA不读源码目录；改`agent/`、`resource/`或`interface.json`后须经`scripts\launch-mfa.ps1`同步并重启开发MFA。
+MFA不读源码目录；改`agent/`、`resource/`或`interface.json`后用`.\scripts\launch-mfa.ps1`同步并重启开发MFA；修复随原命令生效，无需额外参数或环境变量。
 
 ## 固定运行环境
 - Python：`D:\Documents\workplace\.tools\Miniconda3\envs\maabangdream\python.exe`。

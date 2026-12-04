@@ -31,8 +31,8 @@ except ImportError:
     from task_reporting import TaskProgress, record_failure_reason
 
 from .cooperative_friend import CooperativeFriendFlow
-from .cooperative_friend_ui import CooperativeFriendUIAdapter
-from .difficulty_action import RealtimeDifficultySelect
+from .cooperative_friend_ui import CooperativeFriendUIAdapter, occupied_member_count
+from .difficulty_action import RealtimeDifficultySelect, selected_difficulty
 from .game_effect_settings_action import _click as _maa_click
 from .vision_io import imread_unicode, imwrite_unicode
 from .game_effect_settings_action import _swipe as _maa_swipe
@@ -45,7 +45,6 @@ from .live_session import (
 from .life_monitor import LifeDetector, LifeGuard, LifeStatus
 from .live_visual_gate import MODE_TOGGLE_POINT, live_performance_mode_is_off
 from .performance_settings_action import RealtimePerformanceSettingsGate
-from .playfield_monitor import PlayfieldDetector
 from .chart_repository import LocalChartRepository
 from .final_cover import (
     FinalCoverResolver, FinalCoverStartupFailure, FinalCoverIdentityConflict,
@@ -142,7 +141,7 @@ AUTOMATIC_PREPARATION_SECONDS = 30.0
 
 
 class _AutomaticPreparationTransition(Exception):
-    """在本局已见选歌页后，把自动开演观察交回外层，避免继续点击旧页面。"""
+    """把本局转场观察交回外层，避免继续点击旧页面。"""
 
     def __init__(self, image, reason):
         self.image = image
@@ -431,7 +430,6 @@ class CooperativeLiveFlow:
         self.detector = LifeDetector()
         # 准备完毕后的短黑场可能只持续一帧；漏检时先用与本局身份一致的
         # 稳定最终封面放行；演奏场误判不能抢先结束最终封面的连续检测。
-        self.playfield_detector = PlayfieldDetector()
         self.playfield_entry_evidence = CooperativePlayfieldEntryEvidence()
         self.song_choice_pause_pending = True
         self.templates = {
@@ -511,16 +509,6 @@ class CooperativeLiveFlow:
         except Exception as exc:
             print(f"CooperativeStartup diagnostics_warning={type(exc).__name__}: {exc}", flush=True)
 
-    def _startup_playfield_visible(self, image):
-        if getattr(self, "_startup_recorder", None) is None:
-            return None
-        try:
-            return bool(self.playfield_detector(image))
-        except Exception as exc:
-            # 仅为诊断读取演奏场；检测器故障不能改变最终封面的业务结果。
-            print(f"CooperativeStartup diagnostics_warning={type(exc).__name__}: {exc}", flush=True)
-            return None
-
     def template_box(
         self,
         image: np.ndarray,
@@ -579,6 +567,7 @@ class CooperativeLiveFlow:
         deadline = time.monotonic() + timeout
         image = self.capture()
         while True:
+            room_wait_visible = False
             if detect_member_exit:
                 check_preplay_connection_failed(self, image)
             if detect_member_exit and self.visible(
@@ -596,7 +585,12 @@ class CooperativeLiveFlow:
                         self._observe_preparation_countdown(name, image)
                     return name, image
             if getattr(self, "_observing_preparation_countdown", False):
-                self._observe_preparation_countdown(None, image)
+                if "ready_button" in names and self._preparation_page_difficulty(image) is not None:
+                    self._observe_preparation_countdown("preparation-page", image)
+                    return "preparation-page", image
+                room_wait_visible = self.visible(image, "room_wait")
+            if getattr(self, "_observing_preparation_countdown", False):
+                self._observe_preparation_countdown("room-wait" if room_wait_visible else None, image)
             if time.monotonic() >= deadline:
                 return None, image
             time.sleep(interval)
@@ -825,6 +819,7 @@ class CooperativeLiveFlow:
                 self.visible(image, name)
                 for name in ("room_wait", "song_unspecified", "ready_button")
             ):
+                self._room_observation_confirmed = True
                 print(
                     "CooperativeLive room_entry=confirmed marker=known-lobby",
                     flush=True,
@@ -1015,10 +1010,12 @@ class CooperativeLiveFlow:
     def enter_friend_room(self) -> None:
         self.friend_machine = self.new_friend_machine("guest")
         self.friend_machine.join_friend_invitation(timeout_s=90.0)
+        self._room_observation_confirmed = True
 
     def enter_host_room(self) -> None:
         self.friend_machine = self.new_friend_machine("host")
         self.friend_machine.host_invite_all(timeout_s=90.0, expected_members=2)
+        self._room_observation_confirmed = True
         self.start_host_room()
 
     def start_host_room(self) -> None:
@@ -1074,6 +1071,8 @@ class CooperativeLiveFlow:
             time.sleep(min(0.1, remaining))
 
     def _observe_preparation_countdown(self, state, image) -> None:
+        if self.stopped():
+            raise InterruptedError("用户已停止任务")
         now = time.monotonic()
         if state == "song_unspecified" and getattr(self, "_song_choice_observed_at", None) is None:
             self._song_choice_observed_at = now
@@ -1082,33 +1081,105 @@ class CooperativeLiveFlow:
                 + AUTOMATIC_PREPARATION_SECONDS
             )
             print("CooperativeLive countdown stage=song-choice automatic_ready_seconds=60", flush=True)
-        if state == "ready_button" and getattr(self, "_preparation_observed_at", None) is None:
+        if state in {"ready_button", "preparation-page"} and getattr(self, "_preparation_observed_at", None) is None:
             self._preparation_observed_at = now
             deadline = now + AUTOMATIC_PREPARATION_SECONDS
             previous = getattr(self, "_automatic_preparation_deadline", None)
             self._automatic_preparation_deadline = min(previous, deadline) if previous is not None else deadline
             print("CooperativeLive countdown stage=preparation automatic_ready_seconds=30", flush=True)
         deadline = getattr(self, "_automatic_preparation_deadline", None)
-        if deadline is None:
+        if state in {"song_unspecified", "ready_button", "preparation-page", "room-wait"}:
+            self._room_observation_confirmed = True
+            # 可辨房间页中断封面连续性，下一段候选须从新截图重新建立。
+            self._preparation_cover_resolver = None
+        if deadline is None and not getattr(self, "_room_observation_confirmed", False):
             return
         if state is None and isinstance(image, np.ndarray) and image.shape[:2] == (720, 1280):
             if _frame_is_black_transition(image):
+                self._preparation_cover_resolver = None
                 raise _AutomaticPreparationTransition(image, "black-transition")
-            resolver = getattr(self, "_preparation_cover_resolver", None)
-            run = current_live_run()
-            run_id = getattr(run, "run_id", None)
-            if resolver is None or getattr(self, "_preparation_cover_run_id", None) != run_id:
-                resolver = self.make_final_cover_entry_resolver()
-                self._preparation_cover_resolver = resolver
-                self._preparation_cover_run_id = run_id
-            if resolver is not None:
-                resolution = resolver.observe(image)
-                if resolution is not None:
-                    update_live_run(startup_final_cover_image=image.copy(),
-                                    startup_final_cover_resolution=resolution)
-                    raise _AutomaticPreparationTransition(image, "final-cover")
-        if now >= deadline:
+            reason = self._observe_preparation_cover(image)
+            if reason is not None:
+                raise _AutomaticPreparationTransition(image, reason)
+        if deadline is not None and now >= deadline:
             raise _AutomaticPreparationTransition(image, "countdown-expired")
+
+    def _preparation_page_difficulty(self, image) -> str | None:
+        """用成员卡布局和四枚以上难度圆钮识别页面，按钮可点击性另行核验。"""
+        if not isinstance(image, np.ndarray) or image.shape[:2] != (720, 1280):
+            return None
+        key = self._preparation_frame_key(image)
+        if key == getattr(self, "_preparation_page_frame_key", None):
+            return self._preparation_page_actual
+        self._preparation_page_frame_key = key
+        self._preparation_page_actual = None
+        gray = cv2.cvtColor(image[537:615, 560:980], cv2.COLOR_BGR2GRAY)
+        circles = cv2.HoughCircles(gray, cv2.HOUGH_GRADIENT, 1, 65,
+            param1=100, param2=21, minRadius=25, maxRadius=36)
+        if circles is None:
+            return None
+        matched = sum(any(abs(cx + 560 - x) <= 12 and abs(cy + 537 - y) <= 12
+                          for cx, cy, _ in circles[0])
+                      for x, y in COOPERATIVE_DIFFICULTY_TARGETS.values())
+        if matched < 4 or occupied_member_count(image) < 2:
+            return None
+        self._preparation_page_actual = selected_difficulty(image, COOPERATIVE_DIFFICULTY_TARGETS)
+        return self._preparation_page_actual
+
+    def _preparation_frame_key(self, image):
+        timestamp = getattr(self, "_last_capture_timestamp", None)
+        if timestamp is not None:
+            # 截图副本沿用采集凭据时，也不能重复推进封面稳定性。
+            return ("capture", timestamp)
+        return ("direct", id(image), time.monotonic())
+
+    def _observe_preparation_cover(self, image) -> str | None:
+        run = current_live_run()
+        if run is None:
+            return None
+        signature = (run.run_id, run.difficulty, run.song_level, run.song_id,
+                     run.prepared_for_play, getattr(self, "_preparation_gates_complete", False))
+        if getattr(self, "_preparation_cover_signature", None) != signature:
+            self._preparation_cover_resolver = None
+            self._preparation_cover_signature = signature
+            self._last_cover_frame_key = None
+        # 同一缓存截图可经过多个观察入口，连续性只消费一次。直接调用保留时间戳兼容。
+        key = self._preparation_frame_key(image)
+        if key == getattr(self, "_last_cover_frame_key", None):
+            return None
+        self._last_cover_frame_key = key
+        if (self._preparation_page_difficulty(image) is not None
+                or self.visible(image, "song_unspecified") or self.visible(image, "room_wait")):
+            self._preparation_cover_resolver = None
+            return None
+        resolver = getattr(self, "_preparation_cover_resolver", None)
+        if resolver is None:
+            self._start_startup_diagnostics()
+            resolver = self.make_final_cover_entry_resolver()
+            self._preparation_cover_resolver = resolver
+        if resolver is None:
+            return None
+        resolution = resolver.observe(image)
+        observation_only = not getattr(self, "_preparation_gates_complete", False)
+        self._startup_record(image, "preparation-cover", **cover_diagnostic(resolver),
+                             observation_only=observation_only,
+                             candidate_matched=resolution is not None,
+                             confirmed=resolution is not None and not observation_only)
+        if resolution is None:
+            return None
+        if observation_only:
+            actual_verified = bool(run.prepared_for_play)
+            print(f"CooperativeLive final_cover=candidate actual_difficulty_verified={str(actual_verified).lower()} "
+                  "profile_gate=unverified input=blocked reason=preparation-gates-incomplete", flush=True)
+            return "final-cover-unverified"
+        update_live_run(startup_final_cover_image=image.copy(), startup_final_cover_resolution=resolution)
+        return "final-cover"
+
+    def _unverified_cover_failure(self):
+        run = current_live_run()
+        missing = ("匹配 Profile 与准备门禁" if run is not None and run.prepared_for_play
+                   else "本局实际难度与匹配 Profile")
+        return FinalCoverStartupFailure(f"最终封面已匹配到候选，但未能确认{missing}；未启动演奏输入")
 
     def wait_for_preparation(self) -> None:
         self._observing_preparation_countdown = True
@@ -1139,7 +1210,7 @@ class CooperativeLiveFlow:
                 raise InterruptedError("用户已停止任务")
             # 真实轮询已处理当前图；这里仅兼容直接返回阶段的调用者，不重复计封面帧。
             self._observe_preparation_countdown(state, None)
-            if state == "ready_button":
+            if state in {"ready_button", "preparation-page"}:
                 # 首轮已提前确认时不把筛歌窗口顺延到后续轮次。
                 self.song_choice_pause_pending = False
                 return
@@ -1199,6 +1270,8 @@ class CooperativeLiveFlow:
             raise InterruptedError("用户已停止任务")
         self._start_startup_diagnostics()
         run = current_live_run()
+        if transition.reason == "final-cover-unverified":
+            raise self._unverified_cover_failure()
         if not (transition.reason == "final-cover" and run is not None
                 and run.startup_final_cover_resolution is not None):
             self.watch_member_exit_before_black(
@@ -1220,7 +1293,9 @@ class CooperativeLiveFlow:
 
     def _wait_for_automatic_start(self, initial_image) -> np.ndarray:
         # 页面已自行推进时，只观察当前画面直至转场或本局截止，不重发准备页坐标。
-        deadline = self._automatic_preparation_deadline
+        deadline = getattr(self, "_automatic_preparation_deadline", None)
+        if deadline is None:
+            deadline = time.monotonic() + ROOM_SONG_CHOICE_TIMEOUT_SECONDS
         image = initial_image
         while True:
             if self.stopped():
@@ -1231,6 +1306,9 @@ class CooperativeLiveFlow:
             if self.visible(image, "ready_button"):
                 self._observe_preparation_countdown("ready_button", None)
                 return image
+            if self._preparation_page_difficulty(image) is not None:
+                self._observe_preparation_countdown("preparation-page", image)
+                return image
             self._observe_preparation_countdown(None, image)
             if time.monotonic() >= deadline:
                 raise _AutomaticPreparationTransition(image, "countdown-expired")
@@ -1238,12 +1316,7 @@ class CooperativeLiveFlow:
             image = self.capture()
 
     def _prepare_from_page(self) -> None:
-        if getattr(self, "_automatic_preparation_deadline", None) is not None:
-            if self.stopped():
-                raise InterruptedError("用户已停止任务")
-            image = self.capture()
-            if not self.visible(image, "ready_button"):
-                self._wait_for_automatic_start(image)
+        image = self._capture_preparation_page()
         difficulty = str(self.settings["difficulty"])
         difficulty_params = {
             "difficulty": difficulty,
@@ -1262,9 +1335,17 @@ class CooperativeLiveFlow:
             # 协力歌曲由房间决定；Special 不存在时显式回退 Expert，后续流程
             # 必须只消费实际选中的难度，不能继续拿 Special 谱面演奏。
             difficulty_params["fallback_difficulties"] = ["Expert"]
-        if not RealtimeDifficultySelect().run(
-            self.context, self.action_argv(difficulty_params)
-        ):
+        difficulty_action = RealtimeDifficultySelect()
+        selected = difficulty_action.run_for_cooperative(
+            self.context, self.action_argv(difficulty_params),
+            capture=self._capture_preparation_page,
+            can_select=lambda image: self.visible(image, "ready_button"),
+            initial_image=image,
+            wait_for_button=self._wait_for_ready_button_or_transition,
+            transition_errors=(_AutomaticPreparationTransition, FinalCoverStartupFailure,
+                               MemberExited, RoomEntryTransient, InterruptedError),
+        )
+        if not selected:
             if self.stopped():
                 raise InterruptedError("用户已停止任务")
             if getattr(self, "_automatic_preparation_deadline", None) is not None:
@@ -1295,9 +1376,14 @@ class CooperativeLiveFlow:
             "defer_native_prearm": True,
             "cache_preparation_image": True,
         }
-        if not RealtimePerformanceSettingsGate().run(
-            self.context, self.action_argv(performance_params)
-        ):
+        performance_action = RealtimePerformanceSettingsGate()
+        verified = performance_action.run_for_cooperative(
+            self.context, self.action_argv(performance_params),
+            capture=self._capture_preparation_page,
+            transition_errors=(_AutomaticPreparationTransition, FinalCoverStartupFailure,
+                               MemberExited, RoomEntryTransient, InterruptedError),
+        )
+        if not verified:
             raise RuntimeError("协力准备页流速复核失败")
         self._preparation_gates_complete = True
         self._preparation_cover_resolver = None
@@ -1322,6 +1408,22 @@ class CooperativeLiveFlow:
             flush=True,
         )
 
+    def _capture_preparation_page(self, initial_image=None):
+        image = self.capture() if initial_image is None else initial_image
+        if self.stopped():
+            raise InterruptedError("用户已停止任务")
+        check_preplay_connection_failed(self, image)
+        if self.visible(image, "member_exit_title", 0.93):
+            raise MemberExited("协力成员退出房间")
+        state = "ready_button" if self.visible(image, "ready_button") else None
+        if state is None and self._preparation_page_difficulty(image) is not None:
+            state = "preparation-page"
+        self._observe_preparation_countdown(state, image)
+        if state is None:
+            # 未辨页面只被动观察，不能给难度和设置动作提供旧坐标依据。
+            return self._wait_for_automatic_start(image)
+        return image
+
     def ensure_performance_mode_off(
         self,
         *,
@@ -1341,6 +1443,12 @@ class CooperativeLiveFlow:
             reused = image is not None
             if image is None:
                 image = self.capture()
+            if not self.visible(image, "ready_button"):
+                self._observe_preparation_countdown(
+                    "preparation-page" if self._preparation_page_difficulty(image) is not None else None, image)
+                # 遮挡恢复后仍须完成表现设置，只有当前可点击页面才允许操作。
+                image = self._wait_for_ready_button_or_transition(image)
+                reused = False
             deadline = getattr(self, "_automatic_preparation_deadline", None)
             if deadline is not None:
                 self._observe_preparation_countdown("ready_button" if self.visible(image, "ready_button") else None, image)
@@ -1402,6 +1510,11 @@ class CooperativeLiveFlow:
             reused = image is not None
             if image is None:
                 image = self.capture()
+            if self.stopped():
+                raise InterruptedError("用户已停止任务")
+            check_preplay_connection_failed(self, image)
+            if self.visible(image, "member_exit_title", 0.93):
+                raise MemberExited("协力成员退出房间")
             box = self.template_box(image, "ready_button", 0.90)
             if box is None and reused:
                 # 缓存帧只用于加速肯定匹配；若没看到按钮，必须再采一张新图，
@@ -1412,12 +1525,8 @@ class CooperativeLiveFlow:
             self._startup_record(image, "ready-before-click", attempt=attempt + 1,
                                  ready_visible=box is not None, cached_preparation=reused)
             if box is None:
-                # 按钮已消失：已进入准备完毕/成员等待或加载流程。
-                print(
-                    f"CooperativeLive ready=confirmed attempt={attempt + 1}",
-                    flush=True,
-                )
-                return "already-confirmed"
+                image = self._wait_for_ready_button_or_transition(image)
+                box = self.template_box(image, "ready_button", 0.90)
             left, top, width, height = box
             print(
                 "CooperativeLive ready_click "
@@ -1427,6 +1536,10 @@ class CooperativeLiveFlow:
             )
             self.click((left + width // 2, top + height // 2))
             delivery = self.watch_ready_delivery_after_click()
+            if delivery == "receipt-unknown":
+                image = self._wait_for_ready_button_or_transition(self._ready_delivery_image)
+                self._ready_delivery_image = None
+                continue
             if delivery != "still-visible":
                 print(
                     "CooperativeLive ready=confirmed "
@@ -1437,6 +1550,25 @@ class CooperativeLiveFlow:
             image = None
         raise RuntimeError("点击准备完毕后按钮仍在，触控可能未送达")
 
+    def _wait_for_ready_button_or_transition(self, image):
+        deadline = getattr(self, "_automatic_preparation_deadline", None)
+        if deadline is None:
+            deadline = time.monotonic() + AUTOMATIC_PREPARATION_SECONDS
+        while True:
+            if self.stopped():
+                raise InterruptedError("用户已停止任务")
+            check_preplay_connection_failed(self, image)
+            if self.visible(image, "member_exit_title", 0.93):
+                raise MemberExited("协力成员退出房间")
+            if self.template_box(image, "ready_button", 0.90) is not None:
+                return image
+            state = "preparation-page" if self._preparation_page_difficulty(image) is not None else None
+            self._observe_preparation_countdown(state, image)
+            if time.monotonic() >= deadline:
+                raise _AutomaticPreparationTransition(image, "countdown-expired")
+            time.sleep(0.1)
+            image = self.capture()
+
     def watch_ready_delivery_after_click(
         self,
         timeout: float = READY_DELIVERY_OBSERVE_SECONDS,
@@ -1444,6 +1576,7 @@ class CooperativeLiveFlow:
         """点击后高频观察送达，避免固定睡眠吞掉短黑场转场。"""
         started_at = time.monotonic()
         deadline = started_at + float(timeout)
+        last_ready_visible = True
         while time.monotonic() < deadline:
             if self.stopped():
                 raise InterruptedError("用户已停止任务")
@@ -1455,10 +1588,16 @@ class CooperativeLiveFlow:
                 raise MemberExited("协力成员退出房间")
             if _frame_is_black_transition(image):
                 outcome = "black"
-            elif self.template_box(image, "ready_button", 0.90) is None:
-                outcome = "button-gone"
             else:
-                self._startup_record(image, "ready-delivery", ready_visible=True, black=False)
+                if self.template_box(image, "ready_button", 0.90) is not None:
+                    last_ready_visible = True
+                    self._startup_record(image, "ready-delivery", ready_visible=True, black=False)
+                    time.sleep(0.05)
+                    continue
+                # 按钮瞬时遮挡也继续观察，恢复后仍可按既有三次预算重试。
+                last_ready_visible = False
+                state = "preparation-page" if self._preparation_page_difficulty(image) is not None else None
+                self._observe_preparation_countdown(state, image)
                 time.sleep(0.05)
                 continue
             elapsed_ms = (time.monotonic() - started_at) * 1000.0
@@ -1471,13 +1610,16 @@ class CooperativeLiveFlow:
                 flush=True,
             )
             return outcome
+        outcome = "still-visible" if last_ready_visible else "receipt-unknown"
+        if outcome == "receipt-unknown":
+            self._ready_delivery_image = image
         print(
-            "CooperativeLive ready_delivery outcome=still-visible "
+            f"CooperativeLive ready_delivery outcome={outcome} "
             f"elapsed_ms={(time.monotonic() - started_at) * 1000.0:.1f} "
             f"timeout_s={float(timeout):.3f}",
             flush=True,
         )
-        return "still-visible"
+        return outcome
 
     def make_final_cover_entry_resolver(self) -> FinalCoverResolver | None:
         """构造准备后封面转场识别器，只接受与本局身份一致的稳定封面。"""
@@ -1496,6 +1638,7 @@ class CooperativeLiveFlow:
             ),
             reject_member_loading=self.settings["cooperative_member_loading_guard_enabled"],
             allow_full=False,
+            allow_missing_level=not getattr(self, "_preparation_gates_complete", False),
         )
 
     def watch_member_exit_before_black(
@@ -1519,7 +1662,6 @@ class CooperativeLiveFlow:
         # 每局准备后窗口都从空白动态基线开始，绝不能让上一局未完成的局部
         # 变化跨局累积成“已错过转场”的第二次证据。
         self.playfield_entry_evidence.reset()
-        final_cover_resolver = self.make_final_cover_entry_resolver()
         started_at = time.monotonic()
         deadline = started_at + float(timeout)
         black_seen = False
@@ -1545,8 +1687,12 @@ class CooperativeLiveFlow:
                 if not continue_after_black:
                     return finish("black")
                 black_seen = True
+                self._preparation_cover_resolver = None
                 time.sleep(0.1)
                 continue
+            if black_seen and self._preparation_page_difficulty(image) is not None:
+                # 单次暗帧后若实拍证明仍在准备页，继续保留开演前成员退出窗口。
+                black_seen = False
             if not black_seen:
                 check_preplay_connection_failed(self, image)
             if not black_seen and self.visible(image, "member_exit_title", 0.93):
@@ -1554,32 +1700,20 @@ class CooperativeLiveFlow:
                 finish("member-exit")
                 self.dismiss_member_exit()
                 raise MemberExited("协力成员退出房间")
-            if final_cover_resolver is not None:
-                resolve_started_at = time.monotonic()
-                try:
-                    cover_resolution = final_cover_resolver.observe(image)
-                except Exception as exc:
-                    self._startup_record(image, "ready-transition", **cover_diagnostic(final_cover_resolver),
-                                         error=f"{type(exc).__name__}: {exc}")
-                    raise
-                resolver_ms = (time.monotonic() - resolve_started_at) * 1000
-                self._startup_record(image, "ready-transition", **cover_diagnostic(final_cover_resolver),
-                                     black=False, confirmed=cover_resolution is not None,
-                                     playfield_visible=(self._startup_playfield_visible(image)
-                                                        if cover_resolution is None else None),
-                                     resolver_ms=resolver_ms)
-                if cover_resolution is not None:
-                    update_live_run(
-                        startup_final_cover_image=image.copy(),
-                        startup_final_cover_resolution=cover_resolution,
-                    )
-                    return finish("final-cover")
-            else:
-                self._startup_record(image, "ready-transition", black=False, reason="missing resolver")
+            reason = self._observe_preparation_cover(image)
+            if reason == "final-cover-unverified":
+                raise self._unverified_cover_failure()
+            if reason == "final-cover":
+                return finish(reason)
             # 封面未确认时持续检测；成员加载与局部动画不能替代本局歌曲身份。
             self.playfield_entry_evidence.reset()
             time.sleep(0.1)
         finish("timeout")
+        if not getattr(self, "_preparation_gates_complete", False):
+            diagnostic = cover_diagnostic(getattr(self, "_preparation_cover_resolver", None))
+            raise FinalCoverStartupFailure(
+                "最终封面观察超时，未能实读本局实际难度与匹配 Profile；"
+                f"封面候选={diagnostic['candidate_song_id']}，识别状态={diagnostic['reason']}；未启动演奏输入")
         self.jump_after_download_timeout()
 
     def wait_for_life_depleted_after_missed_transition(
@@ -1995,8 +2129,12 @@ class CooperativeLiveFlow:
         self._automatic_preparation_deadline = None
         self._automatic_start_transition = None
         self._preparation_cover_resolver = None
-        self._preparation_cover_run_id = None
         self._preparation_gates_complete = False
+        self._room_observation_confirmed = False
+        self._preparation_cover_signature = None
+        self._last_cover_frame_key = None
+        self._preparation_page_frame_key = None
+        self._ready_delivery_image = None
         self._observing_preparation_countdown = False
         self._room_entry_evidence = None
         try:
@@ -2016,6 +2154,9 @@ class CooperativeLiveFlow:
                 self.enter_room()
             elif str(self.settings.get("entry_method")) == "host_invite_all":
                 self.start_host_room()
+            if reuse_room:
+                # 留房入口只由上局已确认的留房结果进入，本局仍重建全部封面凭据。
+                self._room_observation_confirmed = True
             if self._room_entry_evidence is not None:
                 self._room_entry_evidence.phase = "song-choice"
             self.wait_for_preparation()

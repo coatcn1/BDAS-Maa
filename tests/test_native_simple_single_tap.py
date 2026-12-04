@@ -215,16 +215,16 @@ def test_phase_limit_at_180_keeps_fast_blocked_until_full_next_step_room():
     assert sampler._blocked_direction is None
 
 
-@pytest.mark.parametrize("direction, expected", [(TimingFeedback.SLOW, -45.), (TimingFeedback.FAST, 45.)])
-@pytest.mark.parametrize("initial_step", [30, 37, 45])
-def test_real_cpp_receipts_feed_three_votes_and_apply_once(direction, expected, initial_step):
+def cpp_three_vote_request(direction, initial_step=45, uncertainty_ms=.5):
     from agent.realtime.native_feedback_ticket import FeedbackReceiptIdentityChain
     from agent.realtime.native_random_great import build_random_great_feedback_plan
     from test_native_life_feedback import _phase_backend
     backend, _ = _phase_backend()
+    backend._clock_uncertainty_ms = uncertainty_ms
+    backend._phase_receipts = type(backend._phase_receipts)(
+        (*row[:5], uncertainty_ms) for row in backend._phase_receipts)
     backend._simple_single_tap_feedback = True
     backend._life_feedback_initial_step_ms = initial_step
-    expected = initial_step if expected > 0 else -initial_step
     backend._feedback_tickets = FeedbackTicketStream("test")
     actions = [dict(kind="tap", due_s=at, lane=index, contact=-1, note_index=index,
         target_x=190 + 150 * index, flick_direction=None) for index, at in enumerate((.1, .2, .3))]
@@ -252,8 +252,74 @@ def test_real_cpp_receipts_feed_three_votes_and_apply_once(direction, expected, 
             first_done_observed_s=at + .05, reused=False), now)
         sampler.observe_frame(_feedback_image(direction), now)
     assert sampler.summary["accepted_requests"] == 1
+    return backend, session
+
+
+@pytest.mark.parametrize("direction, expected", [(TimingFeedback.SLOW, -45.), (TimingFeedback.FAST, 45.)])
+@pytest.mark.parametrize("initial_step", [30, 37, 45])
+def test_real_cpp_receipts_feed_three_votes_and_apply_once(direction, expected, initial_step):
+    backend, session = cpp_three_vote_request(direction, initial_step)
+    expected = initial_step if expected > 0 else -initial_step
     backend._consume_phase_candidate()
     assert backend.phase_status_snapshot().state == "applied"
     assert session.future_phase_offset_ms == expected
     backend._consume_phase_candidate()
     assert session.future_phase_offset_ms == expected
+
+
+@pytest.mark.parametrize("uncertainty_ms", [1.3457, 20.0])
+def test_feedback_owner_applies_real_cpp_three_vote_request_within_clock_limit(uncertainty_ms):
+    backend, session = cpp_three_vote_request(TimingFeedback.FAST, uncertainty_ms=uncertainty_ms)
+    backend._consume_phase_candidate()
+    assert backend.phase_status_snapshot().state == "applied"
+    assert session.future_phase_offset_ms == 45
+    diagnostic = backend._phase_receipt_diagnostics[-1]
+    assert diagnostic["owner"] == "feedback"
+    assert diagnostic["thresholds"]["maximum_clock_uncertainty_ms"] == 20.0
+    assert diagnostic["unique_commits"] == 3
+    assert diagnostic["failed_checks"] == []
+    backend._consume_phase_candidate()
+    assert session.future_phase_offset_ms == 45
+
+
+@pytest.mark.parametrize("source", ["run", "receipt"])
+def test_feedback_owner_rejects_over_20_ms_in_run_or_any_receipt(source):
+    backend, session = cpp_three_vote_request(TimingFeedback.FAST, uncertainty_ms=1.3457)
+    if source == "run":
+        backend._clock_uncertainty_ms = 20.001
+    else:
+        row = backend._phase_receipts.pop()
+        backend._phase_receipts.append((*row[:5], 20.001))
+    backend._consume_phase_candidate()
+    status = backend.phase_status_snapshot()
+    assert status.state == "rejected"
+    assert status.terminal_reason == "untrusted-execution-receipts"
+    assert session.future_phase_offset_ms == 0
+    diagnostic = backend._phase_receipt_diagnostics[-1]
+    assert ("clock-untrusted" if source == "run" else "invalid-receipt-data") in diagnostic["failed_checks"]
+    assert diagnostic["thresholds"]["maximum_clock_uncertainty_ms"] == 20.0
+
+
+@pytest.mark.parametrize("guard", ["stale", "few", "hold", "residual"])
+def test_feedback_clock_tolerance_keeps_receipt_and_touch_guards(guard):
+    backend, session = cpp_three_vote_request(TimingFeedback.FAST, uncertainty_ms=1.3457)
+    expiry = backend._phase_slot[-1]
+    if guard == "stale":
+        backend._phase_receipts = type(backend._phase_receipts)(
+            (row[0], .1 + index * .05, *row[2:]) for index, row in enumerate(backend._phase_receipts))
+    elif guard == "few":
+        backend._phase_receipts.pop()
+    elif guard == "hold":
+        backend._compiler.phase_boundary_safe = lambda: False
+    else:
+        backend._phase_receipts = type(backend._phase_receipts)(
+            (row[0], row[1], 40.001, 40.001, row[4], row[5]) for row in backend._phase_receipts)
+    backend._consume_phase_candidate()
+    assert session.future_phase_offset_ms == 0
+    if guard == "residual":
+        assert backend.phase_status_snapshot().state == "rejected"
+        assert backend._phase_receipt_diagnostics[-1]["failed_checks"] == ["high-execution-residual"]
+    else:
+        assert backend.phase_status_snapshot().state == (
+            "waiting-touch-boundary" if guard == "hold" else "waiting-execution-receipts")
+        assert backend._phase_slot[-1] == expiry

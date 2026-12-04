@@ -249,6 +249,17 @@ class RealtimeDifficultySelect(CustomAction):
     """Select and confirm difficulty before the start button can be clicked."""
 
     def run(self, context: Context, argv: CustomAction.RunArg) -> bool:
+        return self._run(context, argv)
+
+    def run_for_cooperative(self, context, argv, *, capture, can_select, initial_image,
+                            wait_for_button, transition_errors):
+        """协力复用现有截图观察转场，按钮缺失时仅实读当前难度。"""
+        return self._run(context, argv, capture=capture, can_select=can_select,
+                         initial_image=initial_image, wait_for_button=wait_for_button,
+                         transition_errors=transition_errors)
+
+    def _run(self, context, argv, *, capture=None, can_select=None, initial_image=None,
+             wait_for_button=None, transition_errors=()) -> bool:
         try:
             params = json.loads(argv.custom_action_param or "{}")
             requested = str(params.get("difficulty", "Easy"))
@@ -259,7 +270,7 @@ class RealtimeDifficultySelect(CustomAction):
                 return True
             track_live_run = bool(params.get("track_live_run", True))
             identity_read = bool(params.get("identity_read", True))
-            if track_live_run:
+            if track_live_run and capture is None:
                 reset_live_run(
                     mode=str(params.get("mode", "realtime")),
                     difficulty=requested,
@@ -268,7 +279,11 @@ class RealtimeDifficultySelect(CustomAction):
                     expected_note_speed=params.get("note_speed"),
                     debug_recording=bool(params.get("debug_recording", False)),
                 )
+            elif track_live_run:
+                update_live_run(debug_recording=bool(params.get("debug_recording", False)))
             controller = context.tasker.controller
+            capture_frame = capture or (lambda: controller.post_screencap().wait().get())
+            last_image = initial_image
             configured_targets = params.get("difficulty_targets", DIFFICULTY_TARGETS)
             targets = {
                 str(name): tuple(int(value) for value in point)
@@ -308,10 +323,28 @@ class RealtimeDifficultySelect(CustomAction):
                         before = controller.post_screencap().wait().get()
                         if not song_selection_visible(before):
                             raise RuntimeError("当前不是歌曲选择页，停止组曲难度输入")
-                    require_game_foreground(controller)
-                    controller.post_click(*target).wait()
-                    time.sleep(float(params.get("verify_delay_seconds", 0.35)))
-                    image = controller.post_screencap().wait().get()
+                    before = last_image if capture is not None else None
+                    if capture is not None and before is None:
+                        before = capture_frame()
+                    read_only = before is not None and not can_select(before)
+                    if read_only and selected_difficulty(before, targets) != effective:
+                        before = wait_for_button(before)
+                        read_only = False
+                    if read_only:
+                        image = before
+                    else:
+                        # 协力截图回调可能执行嵌套任务，旧反向代理不能跨回调用于输入。
+                        controller = context.tasker.controller
+                        require_game_foreground(controller)
+                        if context.tasker.stopping:
+                            return True
+                        controller = context.tasker.controller
+                        controller.post_click(*target).wait()
+                        if context.tasker.stopping:
+                            return True
+                        time.sleep(float(params.get("verify_delay_seconds", 0.35)))
+                        image = capture_frame()
+                    last_image = image
                     recognized = selected_difficulty(image, targets)
                     last_recognized = recognized
                     print(
@@ -427,9 +460,7 @@ class RealtimeDifficultySelect(CustomAction):
                         if context.tasker.stopping:
                             return True
                         time.sleep(identity_delay)
-                        identity_image = (
-                            controller.post_screencap().wait().get()
-                        )
+                        identity_image = capture_frame()
 
                     assert best_reading is not None
                     (
@@ -489,6 +520,8 @@ class RealtimeDifficultySelect(CustomAction):
             )
             return False
         except Exception as exc:
+            if isinstance(exc, transition_errors):
+                raise
             if not context.tasker.stopping:
                 record_failure_reason(
                     f"难度选择异常：{type(exc).__name__}: {exc}"

@@ -3976,6 +3976,21 @@ class NativeMinitouchBackend:
         elif self._state != "failed":
             self._state = "cancelled"
         report = self.report()
+        if self._release_confirmed is not True:
+            # 一次性收尾摘要让缺发送、缺尾与解析拒绝可区分；诊断异常不改变释放结论。
+            try:
+                release_summary = {key: self._release_diagnostics.get(key) for key in (
+                    'release_receipt_status', 'reset_requested', 'reset_sent',
+                    'release_matched_commands', 'release_expected_commands', 'release_sequence_error',
+                    'release_rejection_detail', 'release_failure_cursor', 'release_reader_error',
+                    'release_log_tail_pending', 'release_pending_log_batches', 'release_wait_budget_ms',
+                    'release_send_elapsed_ms')}
+                release_summary.update(run_id=self._run_id, device_cleanup_confirmed=device_release_ok,
+                    session_cancel_confirmed=session_cancel_confirmed, owner_stopped=owner_stopped,
+                    stop_latency_ms=self._release_latency_ms)
+                safe_print('NativeMinitouch release_status ' + json.dumps(release_summary, ensure_ascii=False), flush=True)
+            except Exception:
+                pass
         print(
             "NativeMinitouch session_stats "
             f"run_id={self._run_id} state={self._state} "

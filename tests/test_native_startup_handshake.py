@@ -229,7 +229,7 @@ def test_unproven_startup_rollback_retains_claim(tmp_path, monkeypatch, minitouc
         assert all(args[0] != "shell" for args, _ in state.cleanup_calls)
     if fault == "foreign-forward":
         assert all(args != ("forward", "--remove", "tcp:15001") for args, _ in state.cleanup_calls)
-    with pytest.raises(DeviceSafetyError, match="already leased"):
+    with pytest.raises(DeviceSafetyError, match="占用状态无法核验|上次任务遗留"):
         NativeRunDeviceClaim(
             backend._native_device_claim.runtime, BOOT, "retry", registry_root=registry,
         ).acquire()

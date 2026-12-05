@@ -31,7 +31,7 @@ def _env_flag(name: str) -> bool:
 
 
 class NativePrearmError(RuntimeError):
-    """预武装缓存缺失、过期或身份不匹配。"""
+    """Native 准备失败，或缓存缺失、过期及身份不匹配。"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -441,10 +441,11 @@ def prepare_native_for_settings_gate(
                                    "formal", "challenge", "cooperative", "versus", "continuous", "medley"}),
         **solo_feedback_options,
     )
-    backend = backend_factory(selection.path, **backend_options)
-    ready_deadline = time.monotonic() + float(ready_timeout_s)
+    backend = None
     backend_stopped = False
     try:
+        backend = backend_factory(selection.path, **backend_options)
+        ready_deadline = time.monotonic() + float(ready_timeout_s)
         backend.arm()
         ready_kwargs = {} if wait_observer is None and should_stop is None else {
             "wait_observer": wait_observer, "should_stop": should_stop}
@@ -484,11 +485,11 @@ def prepare_native_for_settings_gate(
             if should_stop is not None and should_stop():
                 raise InterruptedError("用户已停止任务")
     except Exception as exc:
-        if not backend_stopped:
+        if backend is not None and not backend_stopped:
             NativePrearmManager._stop_backend(backend, "prepare-failed")
         if isinstance(exc, InterruptedError):
             raise
-        raise RuntimeError(
+        raise NativePrearmError(
             "Native 预武装失败："
             f"{type(exc).__name__}: {exc}"
         ) from exc

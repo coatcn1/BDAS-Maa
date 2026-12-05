@@ -2023,6 +2023,142 @@ def test_native_release_sends_all_ups_before_reset_and_requires_full_sequence():
     assert device.release_diagnostics["release_sequence_confirmed"] is True
 
 
+@pytest.mark.parametrize('old_command,missing_marker', [('c', False), ('w 0', False), ('w 0', True)])
+def test_release_accepts_current_sequence_after_old_line_waited_for_log_lock(old_command, missing_marker):
+    device = NativeMinitouchDevice("unused", "unused")
+    device._closed = False
+    device._max_contacts = 3
+    device._touch_possible = True
+    old_line_waiting = threading.Event()
+    continue_reader = threading.Event()
+    published = []
+
+    class ReaderGate:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.reader = None
+
+        def __enter__(self):
+            if threading.current_thread() is self.reader:
+                old_line_waiting.set()
+                assert continue_reader.wait(1)
+            self.lock.acquire()
+            return self
+
+        def __exit__(self, *_args):
+            self.lock.release()
+
+    gate = ReaderGate()
+    device._log_lock = gate
+    device._client = SimpleNamespace(connected=True, publish=lambda text: published.append(text) or True)
+
+    def read_in_order():
+        device._record_log_line('jlog ' + json.dumps({'st': 1, 'et': 2, 'c': 1, 'cmd': old_command}))
+        commands = published[0].splitlines()
+        if missing_marker:
+            commands.remove('w 0')
+        _ack_release_text(device, '\n'.join(commands))
+
+    reader = threading.Thread(target=read_in_order)
+    gate.reader = reader
+    reader.start()
+    try:
+        assert old_line_waiting.wait(1)
+        assert device.request_reset() is False
+        device._reset_thread.join(1)
+        assert published and device._release_send_cursor == 0
+    finally:
+        continue_reader.set()
+        reader.join(1)
+    assert not reader.is_alive()
+    assert device.reset_executed is not missing_marker
+    assert device.release_diagnostics["release_sequence_error"] is None
+
+
+def test_early_receipt_inside_release_chain_is_still_rejected():
+    device = NativeMinitouchDevice('unused', 'unused')
+    device._closed = False
+    device._max_contacts = 3
+    sent = []
+    device._client = SimpleNamespace(connected=True, publish=lambda text: sent.append(text) or True)
+    device.request_reset()
+    device._reset_thread.join(1)
+    for index, command in enumerate(sent[0].splitlines()):
+        received = device._reset_requested_at_s - 1 if index == 3 else time.perf_counter()
+        device._record_log_line('jlog ' + json.dumps({'st': index * 2, 'et': index * 2 + 1,
+                                                    'c': 1, 'cmd': command}), received_s=received)
+    assert not device.reset_executed
+    assert device.release_diagnostics['release_sequence_error'] == 'malformed-release-jlog'
+    assert device.release_diagnostics['release_rejection_detail'] == 'invalid-jlog-time'
+    first_cursor = device.release_diagnostics['release_failure_cursor']
+    device._invalidate_release_locked('partial-or-failed-release-send')
+    assert device.release_diagnostics['release_sequence_error'] == 'malformed-release-jlog'
+    assert device.release_diagnostics['release_failure_cursor'] == first_cursor
+
+
+def test_release_received_during_remote_cleanup_has_no_obsolete_timeout_error(monkeypatch):
+    device = NativeMinitouchDevice("unused", "unused")
+    device._closed = False
+    device._max_contacts = 3
+    device._pid = 1234
+    device._spawned = True
+    sent = []
+    device._client = SimpleNamespace(connected=True, publish=lambda text: sent.append(text) or True,
+                                     close=lambda: None)
+
+    def cleanup(*_args, timeout_s):
+        device._reset_thread.join(1)
+        _ack_release_text(device, sent[0])
+        return True
+
+    monkeypatch.setattr(device, "_run_adb_cleanup", cleanup)
+    assert device.stop_with_deadline(.1) is True
+    assert device.release_diagnostics["release_sequence_confirmed"] is True
+    assert device.release_diagnostics["forced_kill_used"] is True
+    assert device.last_release_error is None
+
+
+@pytest.mark.parametrize('tail_command,expected', [(None, False), ('c', True), ('d 0 10 10 50', False)])
+def test_final_release_requires_complete_log_tail_after_separate_ack(monkeypatch, tail_command, expected):
+    device = NativeMinitouchDevice('unused', 'unused')
+    device._closed = False
+    device._max_contacts = 3
+    device._pid = 1234
+    device._spawned = True
+
+    class Client:
+        connected = True
+        reads = 0
+
+        def publish(self, text):
+            _ack_release_text(device, text)
+            return True
+
+        def receive(self, *_args):
+            self.reads += 1
+            if self.reads == 1:
+                if tail_command is None:
+                    self.connected = False
+                return 'jlog {"st":50,"et":51,"c":1,"cmd":"'
+            self.connected = False
+            return tail_command + '"}\n'
+
+        def close(self):
+            self.connected = False
+
+    client = Client()
+    device._client = client
+
+    def cleanup(*_args, timeout_s):
+        assert device.reset_executed
+        device._read_logs(client)
+        return True
+
+    monkeypatch.setattr(device, '_run_adb_cleanup', cleanup)
+    assert device.stop_with_deadline(.2) is expected
+    assert device.release_diagnostics['release_sequence_confirmed'] is expected
+
+
 @pytest.mark.parametrize("failure", ["single-reset", "missing-up", "missing-commit", "missing-final-commit",
                                      "wrong-order", "late-down", "late-move", "nan", "malformed", "partial-send"])
 def test_release_fsm_rejects_incomplete_or_untrusted_receipts(failure):

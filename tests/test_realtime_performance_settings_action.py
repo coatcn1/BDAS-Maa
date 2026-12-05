@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 
 from agent.realtime import performance_settings_action
+from agent.realtime.native_prearm import NativePrearmError
 from agent.realtime.live_session import (
     current_live_run,
     reset_live_run,
@@ -546,6 +547,29 @@ def test_gate_fails_closed_when_native_prearm_fails_after_home_result(
             context,
             {"difficulty": "Expert", "require_profile": True},
         )
+
+
+@pytest.mark.parametrize('stopped', [False, True])
+def test_gate_reports_native_prearm_reason_and_preserves_manual_stop(monkeypatch, stopped):
+    reasons, terminal_results = [], []
+    context = SimpleNamespace(tasker=SimpleNamespace(stopping=False))
+
+    def fail(_self, *_args, **_kwargs):
+        context.tasker.stopping = stopped
+        raise NativePrearmError('Native 预武装失败：设备上次任务遗留，触控释放待核验')
+
+    monkeypatch.setattr(RealtimePerformanceSettingsGate, '_run', fail)
+    monkeypatch.setattr(performance_settings_action, 'current_live_run', lambda: None)
+    monkeypatch.setattr(performance_settings_action, 'record_failure_reason', reasons.append)
+    monkeypatch.setattr(performance_settings_action, 'write_preflight_terminal_result',
+                        lambda **kwargs: terminal_results.append(kwargs))
+    result = RealtimePerformanceSettingsGate().run(context, SimpleNamespace(custom_action_param='{}'))
+    assert result is stopped
+    if stopped:
+        assert reasons == [] and terminal_results == []
+    else:
+        assert reasons == ['Native 预武装失败：设备上次任务遗留，触控释放待核验']
+        assert terminal_results[0]['terminal_stage'] == 'native_prearm'
 
 
 def test_gate_can_defer_native_prearm_until_final_cover(monkeypatch):

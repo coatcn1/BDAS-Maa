@@ -22,6 +22,31 @@ class DeviceSafetyError(RuntimeError):
     pass
 
 
+class LeaseConflictError(DeviceSafetyError):
+    """占用状态只用于诊断，任何状态都不授予清理或接管权限。"""
+
+    def __init__(self, scope, state, *, owner=None, run_id=None, retained_reason=None):
+        self.scope, self.state = scope, state
+        pid = owner.get('pid') if owner is not None else None
+        self.owner_pid = pid if type(pid) is int and pid > 0 else None
+        self.run_id, self.retained_reason = run_id, retained_reason
+        subject = '当前安装目录' if scope == 'runtime' else '当前设备'
+        messages = {
+            'active': '其他任务正在占用' + subject + '，请等待该任务完成收尾',
+            'retained': '上次任务遗留的租约仍占用' + subject + '，触控释放或收尾待核验',
+            'unknown': subject + '的占用状态无法核验，请保留现场并检查上次任务的释放记录',
+        }
+        details = []
+        if self.owner_pid is not None:
+            details.append(f'owner_pid={self.owner_pid}')
+        if run_id is not None:
+            details.append('run_id=' + json.dumps(run_id, ensure_ascii=False))
+        if retained_reason is not None:
+            details.append('retained_reason=' + retained_reason)
+        suffix = ' (' + ', '.join(details) + ')' if details else ''
+        super().__init__(messages[state] + suffix)
+
+
 def write_json(path: Path, value: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + '.' + uuid4().hex + '.tmp')
@@ -212,7 +237,8 @@ class RuntimeLease:
                 try:
                     path.mkdir()
                 except FileExistsError as exc:
-                    raise DeviceSafetyError('Device or runtime root already leased; uncertain/stale leases require review') from exc
+                    scope = 'runtime' if path == self.paths[0] else 'device'
+                    raise _lease_conflict(self.registry_root, path, scope) from exc
                 self.acquired.append(path)
                 write_json(path / 'owner.json', self.owner)
         except BaseException:
@@ -292,13 +318,73 @@ def _read_owner(path: Path) -> dict:
 
 
 def _process_matches(owner: dict) -> bool:
+    return _owner_process_state(owner) == 'active'
+
+
+def _owner_process_state(owner: dict) -> str:
     pid, created = owner.get('pid'), owner.get('created_at')
-    if type(pid) is not int or pid <= 0 or type(created) not in {int, float} or not math.isfinite(created):
-        return False
     try:
-        return psutil.Process(pid).create_time() == created
-    except (psutil.Error, OSError):
-        return False
+        if (type(pid) is not int or pid <= 0 or type(created) not in {int, float}
+                or not math.isfinite(created) or created <= 0):
+            return 'unknown'
+        return 'active' if psutil.Process(pid).create_time() == created else 'retained'
+    except psutil.NoSuchProcess:
+        return 'retained'
+    except (psutil.Error, OSError, OverflowError):
+        return 'unknown'
+
+
+def _lease_conflict(registry: Path, path: Path, scope: str, *, parent_owner=None) -> LeaseConflictError:
+    """在登记表互斥内有限读取现有 owner，兼容没有残留原因的旧记录。"""
+    owner, run_id, retained_reason = None, None, None
+    try:
+        reject_reparse_path(path / 'owner.json')
+        if parent_owner is None:
+            owner = _read_owner(path)
+        else:
+            owner = parent_owner
+        if (type(owner.get('schema')) is not int or owner['schema'] != 2 or type(owner.get('nonce')) is not str
+                or not 1 <= len(owner['nonce']) <= 128
+                or type(owner.get('runtime_root')) is not str
+                or not 1 <= len(owner['runtime_root']) <= 4096
+                or not Path(owner['runtime_root']).is_absolute()
+                or type(owner.get('boot_id')) is not str):
+            raise DeviceSafetyError('Lease owner identity invalid')
+        boot_id = str(UUID(owner.get('boot_id', ''))).lower()
+        root_key = os.path.normcase(os.path.normpath(owner['runtime_root']))
+        root = registry / ('root-' + hashlib.sha256(root_key.encode()).hexdigest())
+        device = registry / ('device-' + hashlib.sha256(boot_id.encode()).hexdigest())
+        for lease_path in (root, device):
+            reject_reparse_path(lease_path / 'owner.json')
+            if _read_owner(lease_path) != owner:
+                raise DeviceSafetyError('Lease owner pair differs')
+        expected = device / 'native-run-slot' if parent_owner is not None else (root if scope == 'runtime' else device)
+        if path != expected:
+            raise DeviceSafetyError('Lease owner does not match conflict')
+        state = _owner_process_state(owner)
+        slot = device / 'native-run-slot'
+        reject_reparse_path(slot)
+        if slot.exists():
+            reject_reparse_path(slot / 'owner.json')
+            slot_owner = _read_owner(slot)
+            if (type(slot_owner.get('schema')) is not int or slot_owner['schema'] != 1
+                    or type(slot_owner.get('nonce')) is not str or not 1 <= len(slot_owner['nonce']) <= 128
+                    or slot_owner.get('parent_nonce') != owner['nonce']
+                    or slot_owner.get('boot_id') != boot_id or type(slot_owner.get('run_id')) is not str
+                    or not 1 <= len(slot_owner['run_id']) <= 128):
+                raise DeviceSafetyError('Native slot owner identity invalid')
+            slot_state = _owner_process_state(slot_owner)
+            run_id = slot_owner['run_id']
+            retained_reason = slot_owner.get('retained_reason')
+            if retained_reason not in {None, 'input-release-unconfirmed', 'observer-not-terminal', 'claim-cleanup-failed'}:
+                raise DeviceSafetyError('Native slot retention reason invalid')
+            if 'unknown' in (state, slot_state):
+                state = 'unknown'
+            elif retained_reason is not None or slot_state == 'retained':
+                state = 'retained'
+        return LeaseConflictError(scope, state, owner=owner, run_id=run_id, retained_reason=retained_reason)
+    except (OSError, ValueError, TypeError, OverflowError, DeviceSafetyError):
+        return LeaseConflictError(scope, 'unknown')
 
 
 def probe_native_boot_identity(adb_path, serial, *, cancelled=lambda: False, command=None) -> dict:
@@ -339,6 +425,7 @@ class NativeRunDeviceClaim:
         self._slot_acquired = False
         self._state, self._warning = 'new', None
         self._release_reason = None
+        self._retained_reason = None
         self._device = self.registry / ('device-' + hashlib.sha256(self.boot_id.encode()).hexdigest())
         root_key = os.path.normcase(str(self.runtime))
         self._root = self.registry / ('root-' + hashlib.sha256(root_key.encode()).hexdigest())
@@ -369,7 +456,10 @@ class NativeRunDeviceClaim:
                 if _read_owner(self._root) != owner:
                     raise DeviceSafetyError('Explicit parent runtime lease mismatch')
                 self._parent_owner = dict(owner)
-            self._slot.mkdir()
+            try:
+                self._slot.mkdir()
+            except FileExistsError as exc:
+                raise _lease_conflict(self.registry, self._slot, 'device', parent_owner=self._parent_owner) from exc
             self._slot_acquired = True
             self._slot_owner = {'schema': 1, 'nonce': uuid4().hex, 'run_id': self.run_id,
                 'pid': os.getpid(), 'created_at': psutil.Process(os.getpid()).create_time(),
@@ -407,12 +497,28 @@ class NativeRunDeviceClaim:
         if self._state == 'active':
             self._state = 'cleanup-authorized'
 
+    def _retain(self, reason):
+        self._retained_reason = reason
+        try:
+            # 只给仍由本 claim 完整持有的原记录补充原因，写盘失败也保持原锁。
+            reject_reparse_path(self._slot / 'owner.json')
+            if self.current():
+                owner = dict(self._slot_owner, retained_reason=reason)
+                write_json(self._slot / 'owner.json', owner)
+                self._slot_owner = owner
+        except Exception as exc:
+            self._warning = 'retention-record:' + type(exc).__name__
+        self._state = 'retained'
+
     @_serialized_registry
     def finish(self, *, input_released, observer_terminal, startup_rollback=False) -> bool:
         if self._state == 'released':
             return True
+        if self._state == 'retained':
+            return False
         if (not input_released and startup_rollback is not True) or not observer_terminal:
-            self._state = 'retained'
+            reason = 'input-release-unconfirmed' if not input_released and startup_rollback is not True else 'observer-not-terminal'
+            self._retain(reason)
             return False
         try:
             if not self.current():
@@ -427,10 +533,10 @@ class NativeRunDeviceClaim:
             return True
         except Exception as exc:
             self._warning = type(exc).__name__
-            self._state = 'retained'
+            self._retain('claim-cleanup-failed')
             return False
 
     def report(self):
         return {'state': self._state, 'borrowed': self.borrow is not None,
                 'settled': self._state == 'released', 'warning': self._warning,
-                'release_reason': self._release_reason}
+                'release_reason': self._release_reason, 'retained_reason': self._retained_reason}

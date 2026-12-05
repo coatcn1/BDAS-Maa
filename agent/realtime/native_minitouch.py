@@ -255,6 +255,12 @@ class NativeMinitouchDevice:
         self._release_sequence_error: str | None = None
         self._release_log_batches = 0
         self._release_log_carry_pending = False
+        self._release_reader_error: str | None = None
+        self._release_send_started_at_s: float | None = None
+        self._release_send_completed_at_s: float | None = None
+        self._release_failure_cursor: int | None = None
+        self._release_rejection_detail: str | None = None
+        self._release_wait_budget_ms: float | None = None
 
     # -- 基本属性 --
     @property
@@ -290,6 +296,18 @@ class NativeMinitouchDevice:
     def release_diagnostics(self) -> dict[str, object]:
         """返回本轮释放证据；旧日志不能跨 generation 复用。"""
         with self._reset_lock:
+            if not self._reset_requested:
+                receipt_status = 'not-requested'
+            elif not self._reset_sent:
+                receipt_status = 'send-unconfirmed'
+            elif self._release_sequence_error is not None:
+                receipt_status = 'receipt-rejected'
+            elif self._release_log_batches or self._release_log_carry_pending:
+                receipt_status = 'receipt-tail-pending'
+            elif not self._release_sequence_confirmed:
+                receipt_status = 'receipt-incomplete'
+            else:
+                receipt_status = 'confirmed'
             return {
                 "reset_requested": self._reset_requested,
                 "reset_sent": self._reset_sent,
@@ -303,6 +321,20 @@ class NativeMinitouchDevice:
                 "release_sequence_error": self._release_sequence_error,
                 "release_generation": self._reset_generation,
                 "release_send_cursor": self._release_send_cursor,
+                "release_receipt_status": receipt_status,
+                "release_matched_commands": self._release_match_index,
+                "release_expected_commands": len(self._release_commands),
+                "release_failure_cursor": self._release_failure_cursor,
+                "release_rejection_detail": self._release_rejection_detail,
+                "release_reader_error": self._release_reader_error,
+                "release_log_tail_pending": self._release_log_carry_pending,
+                "release_pending_log_batches": self._release_log_batches,
+                "release_wait_budget_ms": self._release_wait_budget_ms,
+                "release_send_elapsed_ms": (
+                    max(0.0, (self._release_send_completed_at_s - self._release_send_started_at_s) * 1000)
+                    if self._release_send_started_at_s is not None and self._release_send_completed_at_s is not None
+                    else None
+                ),
             }
 
     @property
@@ -549,7 +581,10 @@ class NativeMinitouchDevice:
                 else:
                     chunk = client.receive(65536, 500)
                     transport_return_s = None
-            except Exception:  # noqa: BLE001 - 停止阶段套接字可能已关闭
+            except Exception as exc:  # noqa: BLE001 - 停止阶段套接字可能已关闭
+                with self._reset_lock:
+                    if generation == self._reset_generation:
+                        self._release_reader_error = type(exc).__name__
                 break
             with self._reset_lock:
                 if generation != self._reset_generation or (
@@ -645,6 +680,12 @@ class NativeMinitouchDevice:
                 self._invalidate_release_locked("out-of-order-jlog")
                 return
             self._release_last_log_sequence = sequence
+            if (not self._release_match_index and requested_at_s is not None
+                    and type(received_s) in {int, float} and math.isfinite(received_s)
+                    and received_s < requested_at_s):
+                # reader 可能在取时戳后等待日志锁，旧行晚登记不能否决后续本代释放。
+                # 该行也不能供给释放标记；匹配开始后仍严格拒绝任何早到回执。
+                return
             if not line.startswith("jlog "):
                 if self._release_match_index:
                     self._invalidate_release_locked("interrupted-release-sequence")
@@ -668,7 +709,12 @@ class NativeMinitouchDevice:
                 command = event["cmd"]
                 if not isinstance(command, str) or not command or command != command.strip():
                     raise ValueError("invalid-jlog-command")
-            except Exception:
+            except Exception as exc:
+                detail = str(exc)
+                self._release_rejection_detail = (
+                    detail if detail in {'invalid-jlog-time', 'invalid-jlog-command', 'duplicate-jlog-field'}
+                    else type(exc).__name__
+                )
                 self._invalidate_release_locked("malformed-release-jlog")
                 return
             self._release_last_end_ms = values[1]
@@ -693,7 +739,9 @@ class NativeMinitouchDevice:
                 self._confirm_release_locked()
 
     def _invalidate_release_locked(self, reason: str) -> None:
-        self._release_sequence_error = reason
+        if self._release_sequence_error is None:
+            self._release_failure_cursor = self._release_last_log_sequence
+            self._release_sequence_error = reason
         self._release_sequence_confirmed = False
         self._reset_executed = False
         self._touch_possible = True
@@ -756,6 +804,12 @@ class NativeMinitouchDevice:
             self._release_sequence_error = None
             self._release_log_batches = 0
             self._release_log_carry_pending = False
+            self._release_reader_error = None
+            self._release_send_started_at_s = None
+            self._release_send_completed_at_s = None
+            self._release_failure_cursor = None
+            self._release_rejection_detail = None
+            self._release_wait_budget_ms = None
         try:
             self._raise_if_cancelled(cancel_event)
             self._start_transport(cancel_event)
@@ -1040,6 +1094,7 @@ class NativeMinitouchDevice:
                     # 排队末尾单个零等待用 1ms 无触控等待隔开，不能让旧前缀凑齐新标记。
                     prelude = "w 1\n" if self._published_tail_command == "w 0" else ""
                     payload = prelude + "\n".join(self._release_commands) + "\n"
+                    self._release_send_started_at_s = time.perf_counter()
                 if client.connected:
                     sent = bool(client.publish(payload))
         except Exception:
@@ -1048,6 +1103,7 @@ class NativeMinitouchDevice:
             if generation != self._reset_generation:
                 return
             self._last_reset_sent = sent
+            self._release_send_completed_at_s = time.perf_counter()
             self._reset_sent = sent
             if not sent or self._closed or client is not self._client:
                 self._invalidate_release_locked("partial-or-failed-release-send")
@@ -1195,6 +1251,8 @@ class NativeMinitouchDevice:
                 queue_wait_remaining_s,
                 max(0.0, remaining() - cleanup_reserve_s),
             )
+            with self._reset_lock:
+                self._release_wait_budget_ms = reset_wait_s * 1000
             if reset_wait_s > 0:
                 self._reset_executed_event.wait(timeout=reset_wait_s)
             with self._reset_lock:
@@ -1202,8 +1260,6 @@ class NativeMinitouchDevice:
                 if not reset_confirmed:
                     self._forced_kill_used = True
                     self._release_proof = "reset-execution-unconfirmed"
-            if not reset_confirmed:
-                errors.append("本轮 reset 未取得完整 UP/commit/reset 设备 jlog 执行回执")
         remote_ok = True
         pid = self._pid
         if pid is not None:
@@ -1261,10 +1317,14 @@ class NativeMinitouchDevice:
                 errors.append("ADB forward 未在释放预算内移除")
         with self._reset_lock:
             # 清理期间仍可能读到尾部日志；晚到 DOWN/MOVE 必须推翻之前的 ACK。
+            if self._release_log_batches or self._release_log_carry_pending:
+                self._invalidate_release_locked('incomplete-release-log-tail')
             reset_confirmed = not reset_required or (self._reset_executed and self._release_sequence_confirmed)
             release_ok = bool(local_ok and remote_ok and reset_confirmed)
-            if reset_required and not reset_confirmed and not errors:
-                errors.append("完整释放序列在清理期间失效：" + str(self._release_sequence_error or "unconfirmed"))
+            if reset_required and not reset_confirmed:
+                detail = self._release_sequence_error or 'receipt-incomplete'
+                errors.append("本轮 reset 未取得完整 UP/commit/reset 设备 jlog 执行回执："
+                              f"{detail}，matched={self._release_match_index}/{len(self._release_commands)}")
             if release_ok:
                 self._release_proof = (
                     "current-release-sequence-jlog-and-cleanup"

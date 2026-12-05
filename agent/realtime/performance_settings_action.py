@@ -35,6 +35,7 @@ from .live_session import (
     update_live_run,
 )
 from .native_prearm import (
+    NativePrearmError,
     discard_prearmed_backend,
     prepare_native_for_settings_gate,
     frozen_native_runtime_options,
@@ -479,8 +480,9 @@ class RealtimePerformanceSettingsGate(CustomAction):
                     flush=True,
                 )
                 return True
-            reason = f"{type(exc).__name__}: {exc}"
-            record_failure_reason(f"开演前流速设置失败：{reason}")
+            native_prearm_failed = isinstance(exc, NativePrearmError)
+            reason = str(exc) if native_prearm_failed else f"{type(exc).__name__}: {exc}"
+            record_failure_reason(reason if native_prearm_failed else f"开演前流速设置失败：{reason}")
             try:
                 latest_run = current_live_run()
                 if latest_run is not None and latest_run.preparation_identity_image is not None:
@@ -493,7 +495,7 @@ class RealtimePerformanceSettingsGate(CustomAction):
                 write_preflight_terminal_result(
                     output_dir=PROJECT_ROOT / "screencap",
                     params=params,
-                    terminal_stage="performance_settings_gate",
+                    terminal_stage="native_prearm" if native_prearm_failed else "performance_settings_gate",
                     reason=reason,
                     performance_snapshot=performance_snapshot,
                     run_context=run_context,

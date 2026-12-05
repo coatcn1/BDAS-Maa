@@ -212,7 +212,7 @@ def test_settings_prearm_failure_stops_backend_and_leaves_no_cache(tmp_path):
     chart = tmp_path / "charts" / "48" / "expert.json"
     backend = FakeBackend(arm_error=OSError("simulated arm failure"))
 
-    with pytest.raises(RuntimeError, match="simulated arm failure"):
+    with pytest.raises(NativePrearmError, match="Native 预武装失败.*simulated arm failure"):
         prepare_native_for_settings_gate(
             controller=SimpleNamespace(info={
                 "adb_path": "C:/tools/adb.exe",

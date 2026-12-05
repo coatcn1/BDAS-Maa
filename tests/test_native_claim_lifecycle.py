@@ -197,7 +197,7 @@ def test_production_default_claim_factory_uses_canonical_registry_for_two_adb_al
     monkeypatch.setattr(native_play, 'NativeRunDeviceClaim', NativeRunDeviceClaim)
     two._native_serial = 'alias-b-same-physical-boot'
     two.arm()
-    with pytest.raises(RuntimeError, match='already leased'):
+    with pytest.raises(RuntimeError, match='其他任务正在占用当前安装目录'):
         two.wait_until_ready(1)
     two.stop()
     assert 'input-start' not in order_two and one._native_device_claim.current()
@@ -205,6 +205,23 @@ def test_production_default_claim_factory_uses_canonical_registry_for_two_adb_al
     assert one.wait_native_cleanup(4)
     canonical = tmp_path / 'appdata/MaaBanGDream/device-runtime-registry'
     assert not list(canonical.iterdir())
+
+
+def test_unconfirmed_release_writes_one_bounded_summary_and_retains_claim(tmp_path, monkeypatch, capsys):
+    backend, _, _, _, registry = backend_fixture(tmp_path, monkeypatch, release=False)
+    backend.arm()
+    assert backend.wait_until_ready(1)
+    backend.stop()
+    assert not backend.wait_native_cleanup(4)
+    output = capsys.readouterr().out
+    summaries = [line for line in output.splitlines() if line.startswith('NativeMinitouch release_status ')]
+    assert len(summaries) == 1
+    summary = json.loads(summaries[0].removeprefix('NativeMinitouch release_status '))
+    assert summary['device_cleanup_confirmed'] is False
+    assert summary['owner_stopped'] is True
+    assert 'unused' not in summaries[0] and str(tmp_path) not in summaries[0]
+    assert backend.report()['native_device_claim']['retained_reason'] == 'input-release-unconfirmed'
+    assert list(registry.rglob('owner.json'))
 
 
 def test_cancelled_prearm_never_starts_late_input_and_leaves_no_new_claim(tmp_path, monkeypatch):

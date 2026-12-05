@@ -278,41 +278,38 @@ def _balanced_sample(candidates, desired, rng):
     fast_only = [row for row in candidates if row[1] == (-1,)]
     slow_only = [row for row in candidates if row[1] == (1,)]
     both = [row for row in candidates if row[1] == (-1, 1)]
-    for size in range(min(desired, len(candidates)), -1, -1):
-        quotas = list({size // 2, size - size // 2})
-        rng.shuffle(quotas)
-        for fast in quotas:
-            slow = size - fast
-            minimum_fast_only = max(0, fast - len(both), size - len(both) - len(slow_only))
-            if minimum_fast_only > min(fast, len(fast_only)):
-                continue
-            nf = rng.randint(minimum_fast_only, min(fast, len(fast_only)))
-            minimum_slow_only = max(0, size - len(both) - nf)
-            if minimum_slow_only > min(slow, len(slow_only)):
-                continue
-            ns = rng.randint(minimum_slow_only, min(slow, len(slow_only)))
-            flexible = rng.sample(both, size - nf - ns)
-            selected = [(row, -1) for row in rng.sample(fast_only, nf)] + [(row, 1) for row in rng.sample(slow_only, ns)]
-            selected += [(row, -1 if index < fast - nf else 1) for index, row in enumerate(flexible)]
-            rng.shuffle(selected)
-            return selected
-    return []
+    size = min(desired, len(candidates))
+    minimum_fast = max(0, size - len(slow_only) - len(both))
+    maximum_fast = min(size, len(fast_only) + len(both))
+    # 先选满尾池允许的数量，再把 FAST 份额钳到最接近平衡的可行区间。
+    quotas = list({min(max(half, minimum_fast), maximum_fast) for half in (size // 2, size - size // 2)})
+    fast = rng.choice(quotas)
+    slow = size - fast
+    minimum_fast_only = max(0, fast - len(both), size - len(both) - len(slow_only))
+    nf = rng.randint(minimum_fast_only, min(fast, len(fast_only)))
+    minimum_slow_only = max(0, size - len(both) - nf)
+    ns = rng.randint(minimum_slow_only, min(slow, len(slow_only)))
+    flexible = rng.sample(both, size - nf - ns)
+    selected = [(row, -1) for row in rng.sample(fast_only, nf)] + [(row, 1) for row in rng.sample(slow_only, ns)]
+    selected += [(row, -1 if index < fast - nf else 1) for index, row in enumerate(flexible)]
+    rng.shuffle(selected)
+    return selected
 
 
-def _tail_candidate_pool(candidates, actions, tail_start_s, desired):
-    fast_capacity = sum(-1 in row[1] for row in candidates)
-    slow_capacity = sum(1 in row[1] for row in candidates)
-    target = min(desired, len(candidates), 2 * min(fast_capacity, slow_capacity) + 1)
-    pool, fast, slow = [], 0, 0
-    for row in reversed(candidates):
-        # 尾段安全候选全部保留；不足时仅向前扩到仍能完成全局平衡配额的位置。
-        if (float(actions[row[0]]["due_s"]) < tail_start_s and len(pool) >= target
-                and min(fast, slow) >= target // 2):
-            break
-        pool.append(row)
-        fast += -1 in row[1]
-        slow += 1 in row[1]
-    return list(reversed(pool)), target
+def _tail_candidate_pool(candidates, actions, tail_start_s, desired, offset_s=0):
+    pool = []
+    for index, signs, overlap in candidates:
+        due = float(actions[index]["due_s"])
+        if due < tail_start_s:
+            continue
+        # 原键及偏移后的实际输入都须在尾窗内，切点附近仅保留没有越界的方向。
+        tail_signs = tuple(sign for sign in signs if due + sign * offset_s >= tail_start_s)
+        if tail_signs:
+            pool.append((index, tail_signs, overlap))
+    fast_capacity = sum(-1 in row[1] for row in pool)
+    slow_capacity = sum(1 in row[1] for row in pool)
+    target = min(desired, len(pool), 2 * min(fast_capacity, slow_capacity) + 1)
+    return pool, target
 
 
 def _verify_selected_plan(actions, result, selected, visible):
@@ -347,7 +344,7 @@ def plan_random_great(actions, *, options, mode, run_id, level=None, total_judge
                   target_percent=percent, desired=desired, eligible=0, selected=0,
                   planned_percent=0.0, fast=0, slow=0, shortfall=desired, selected_notes=[],
                   actual_great_measured=False, offset_ms=config["native_random_great_offset_ms"],
-                  selection_policy="tail-preferred-v1", preferred_tail_start_s=None,
+                  selection_policy="tail-only-v1", preferred_tail_start_s=None,
                   selection_pool=0, selection_pool_start_s=None, balanced_target=0,
                   eligible_in_preferred_tail=0, selected_in_preferred_tail=0, selected_before_preferred_tail=0,
                   eligibility_policy="separated-hold-300px-v2" if safety_context is not None else "isolated-v1")
@@ -403,7 +400,7 @@ def plan_random_great(actions, *, options, mode, run_id, level=None, total_judge
     rng = random.Random(seed)
     first_visible_s, last_visible_s = judgment_times[0] / 1e9, judgment_times[-1] / 1e9
     tail_start_s = first_visible_s + .8 * (last_visible_s - first_visible_s)
-    pool, balanced_target = _tail_candidate_pool(candidates, actions, tail_start_s, desired)
+    pool, balanced_target = _tail_candidate_pool(candidates, actions, tail_start_s, desired, offset)
     selected = _balanced_sample(pool, desired, rng)
     result, details = list(actions), []
     for (index, signs, overlap), sign in selected:
@@ -426,7 +423,7 @@ def plan_random_great(actions, *, options, mode, run_id, level=None, total_judge
                   preferred_tail_start_s=tail_start_s, selection_pool=len(pool),
                   selection_pool_start_s=float(actions[pool[0][0]]["due_s"]) if pool else None,
                   balanced_target=balanced_target,
-                  eligible_in_preferred_tail=sum(float(actions[row[0]]["due_s"]) >= tail_start_s for row in candidates),
+                  eligible_in_preferred_tail=len(pool),
                   selected_in_preferred_tail=selected_in_tail,
                   selected_before_preferred_tail=len(selected) - selected_in_tail,
                   selected_notes=details, selected_notes_truncated=len(selected) > len(details))

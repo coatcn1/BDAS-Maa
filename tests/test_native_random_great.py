@@ -139,7 +139,7 @@ def test_sufficient_safe_tail_keeps_random_greats_in_last_20_percent():
     for seed in range(20):
         result, report = plan(actions, level=34, run_id=f"tail-{seed}")
         changed = [before for before, after in zip(actions, result) if before != after]
-        assert report["selection_policy"] == "tail-preferred-v1"
+        assert report["selection_policy"] == "tail-only-v1"
         assert report["preferred_tail_start_s"] == pytest.approx(79.2)
         assert report["selection_pool_start_s"] == 80
         assert report["selection_pool"] == report["eligible_in_preferred_tail"] == 19
@@ -150,41 +150,80 @@ def test_sufficient_safe_tail_keeps_random_greats_in_last_20_percent():
         assert abs(report["fast"] - report["slow"]) <= 1
 
 
-def test_tail_widens_only_to_latest_pool_edge_that_preserves_balanced_quota():
+def test_tail_pool_never_extends_before_cutoff_to_fill_quota():
     actions = [action(i, i) for i in range(10)]
     signs = [(-1, 1), (-1, 1), (-1,), (1,), (1,), (-1, 1), (-1,), (-1,), (-1,), (-1,)]
     candidates = [(i, allowed, False) for i, allowed in enumerate(signs)]
     pool, target = _tail_candidate_pool(candidates, actions, 8., 6)
-    assert target == 6
-    assert [row[0] for row in pool] == list(range(3, 10))
+    assert target == 1
+    assert [row[0] for row in pool] == [8, 9]
     for seed in range(20):
         selected = _balanced_sample(pool, 6, random.Random(seed))
-        assert len(selected) == 6
-        assert sum(sign < 0 for _, sign in selected) == 3
+        assert len(selected) == 2
+        assert sum(sign < 0 for _, sign in selected) == 2
         assert all(sign in row[1] for row, sign in selected)
-    assert len(_balanced_sample(pool[1:], 6, random.Random(0))) < target
 
 
-def test_one_sided_tail_widens_without_inventing_more_balanced_candidates():
+def test_one_sided_tail_uses_available_safe_keys_without_backfill():
     actions = [action(i, i) for i in range(10)]
     candidates = [(0, (1,), False)] + [(i, (-1,), False) for i in range(1, 10)]
     pool, target = _tail_candidate_pool(candidates, actions, 8., 8)
-    assert pool == candidates and target == 3
+    assert pool == candidates[-2:] and target == 1
     for seed in range(20):
         selected = _balanced_sample(pool, 8, random.Random(seed))
-        assert len(selected) == 3
-        assert abs(sum(sign < 0 for _, sign in selected) - sum(sign > 0 for _, sign in selected)) == 1
+        assert len(selected) == 2
+        assert all(sign == -1 for _, sign in selected)
 
 
-def test_tail_shortfall_retains_all_available_safe_singles_and_reports_widening():
+@pytest.mark.parametrize('mode', ['cooperative', 'versus'])
+def test_empty_safe_tail_preserves_original_plan_and_reports_shortfall(mode):
     actions = [action(i, i) for i in range(5)]
-    _, report = plan(actions, level=28)
+    result, report = plan(actions, level=28, mode=mode)
     assert report["desired"] == 4
-    assert report["eligible"] == report["balanced_target"] == report["selected"] == 3
-    assert report["shortfall"] == 1
-    assert report["selection_pool_start_s"] == 1
+    assert report["eligible"] == 3
+    assert report["balanced_target"] == report["selected"] == report['selection_pool'] == 0
+    assert report["shortfall"] == 4
+    assert report["selection_pool_start_s"] is None
     assert report["selected_in_preferred_tail"] == 0
-    assert report["selected_before_preferred_tail"] == 3
+    assert report["selected_before_preferred_tail"] == 0
+    assert result == actions and all(before is after for before, after in zip(actions, result))
+
+
+@pytest.mark.parametrize('mode', ['cooperative', 'versus'])
+def test_tail_shortfall_selects_all_available_keys_and_keeps_shift_inside_window(mode):
+    actions = [action(at, index) for index, at in enumerate([0, 1, 7.7, 8.02, 8.5, 9.2, 10])]
+    actions[-2]['kind'] = 'flick'
+    options = ENABLED | {'native_random_great_base_percent': 20, 'native_random_great_max_percent': 20}
+    for seed in range(10):
+        result, report = plan(actions, options=options, mode=mode, run_id=f'cutoff-{seed}')
+        assert report['preferred_tail_start_s'] == 8
+        assert report['eligible'] == 4
+        assert report['selection_pool'] == report['selected'] == 2
+        assert report['shortfall'] == report['desired'] - 2
+        assert report['fast'] == report['slow'] == 1
+        assert report['selected_before_preferred_tail'] == 0
+        assert result[3]['due_s'] == pytest.approx(8.08)
+        assert all(row['original_s'] >= 8 and row['planned_s'] >= 8 for row in report['selected_notes'])
+        assert all(before is after for before, after in zip(actions, result) if before['due_s'] < 8 or before['kind'] != 'tap')
+        assert (result, report) == plan(actions, options=options, mode=mode, run_id=f'cutoff-{seed}')
+
+
+@requires_native
+@pytest.mark.parametrize('mode', ['cooperative', 'versus'])
+def test_real_306_empty_tail_never_moves_safe_opening_keys(mode):
+    path = ROOT / 'resource/charts/bestdori/306/expert.json'
+    if not path.exists():
+        pytest.skip('本地谱面未同步')
+    original = native_engine.compile_chart(path).compile_actions({})
+    ordinary, total = chart_random_great_inputs(path)
+    result, report = plan(original, options=ENABLED | {'native_random_great_offset_ms': 48},
+        mode=mode, run_id='e55d8d1e', level=28, total_judgements=total,
+        ordinary_single_note_indices=ordinary, safety_context=build_random_great_safety_context(path, original))
+    assert total == 772 and report['desired'] == 31
+    assert report['eligible'] == 11 and report['eligible_in_preferred_tail'] == 0
+    assert report['selection_pool'] == report['selected'] == 0
+    assert report['shortfall'] == 31 and report['selected_before_preferred_tail'] == 0
+    assert result == original and all(before is after for before, after in zip(original, result))
 
 
 def test_tail_pool_keeps_odd_extra_direction_random_when_both_signs_are_safe():
@@ -198,6 +237,14 @@ def test_tail_pool_keeps_odd_extra_direction_random_when_both_signs_are_safe():
         fast_counts.add(sum(sign < 0 for _, sign in selected))
         assert len(selected) == 3
     assert fast_counts == {1, 2}
+
+
+def test_tail_pool_requires_original_and_shifted_key_both_inside_window():
+    actions = [action(at, index) for index, at in enumerate([7.98, 8.02, 8.04, 8.2])]
+    candidates = [(0, (1,), False), (1, (-1,), False), (2, (-1, 1), True), (3, (-1, 1), False)]
+    pool, target = _tail_candidate_pool(candidates, actions, 8, 10, .06)
+    assert pool == [(2, (1,), True), (3, (-1, 1), False)]
+    assert target == 2
 
 
 def test_raw_visible_points_include_slide_middle_and_ignore_hidden_and_degenerate_types(tmp_path):
@@ -253,7 +300,9 @@ def test_all_selected_neighbors_retain_up_margin_even_when_both_move_inward(offs
         shifted, report = plan(actions, run_id=str(run), total_judgements=1000,
             options=ENABLED | {"native_random_great_offset_ms": offset,
                                "native_random_great_base_percent": 20, "native_random_great_max_percent": 20})
-        assert report["selected"] == 98
+        assert report['eligible'] == 98
+        assert report["selected"] == report['selection_pool'] == 19
+        assert report['selected_before_preferred_tail'] == 0
         assert min(b["due_s"] - a["due_s"] for a, b in zip(shifted, shifted[1:])) >= .070 - 1e-9
 
 
@@ -391,6 +440,14 @@ def geometry_plan(tmp_path, *, connections=None, tap_at=2., lane=0, extra=(), ma
            {"type": "Slide", "connections": connections or [{"beat": .5, "lane": 2}, {"beat": 5, "lane": 2}]},
            {"type": "Single", "beat": tap_at, "lane": lane}, *extra,
            {"type": "Single", "beat": 8, "lane": 0}]
+    # 将原有几何片段整体移到尾窗，保留片段内部的间隔、轨迹与触点边界。
+    raw = copy.deepcopy(raw)
+    for note in raw[2:]:
+        if 'connections' in note:
+            for point in note['connections']:
+                point['beat'] += 100
+        else:
+            note['beat'] += 100
     path.write_text(json.dumps(raw), encoding="utf-8")
     actions = native_engine.compile_chart(path).compile_actions({})
     ordinary, total = chart_random_great_inputs(path)
@@ -502,7 +559,7 @@ def test_new_backend_plan_freezes_offsets_and_unknown_path_falls_back_with_origi
 
 
 @pytest.mark.parametrize("fast_only,slow_only,both,desired,expected", [
-    (10, 0, 0, 10, 1), (10, 1, 0, 10, 3), (1, 10, 0, 10, 3),
+    (10, 0, 0, 10, 10), (0, 10, 0, 10, 10), (10, 1, 0, 10, 10), (1, 10, 0, 10, 10), (4, 1, 2, 9, 7),
     (10, 0, 10, 12, 12), (0, 10, 10, 12, 12), (6, 6, 39, 43, 43), (0, 0, 0, 5, 0)])
 def test_balanced_direction_quotas_choose_feasible_candidates_before_sampling(fast_only, slow_only, both, desired, expected):
     candidates = [(i, (-1,), False) for i in range(fast_only)]
@@ -510,22 +567,24 @@ def test_balanced_direction_quotas_choose_feasible_candidates_before_sampling(fa
     candidates += [(i + 200, (-1, 1), False) for i in range(both)]
     last_index = max((row[0] for row in candidates), default=0)
     actions = [action(i, i) for i in range(last_index + 1)]
-    pool, target = _tail_candidate_pool(candidates, actions, last_index * .8, desired)
-    assert target == expected
+    pool, target = _tail_candidate_pool(candidates, actions, 0, desired)
+    assert target == min(desired, len(candidates), 2 * min(fast_only + both, slow_only + both) + 1)
+    feasible_imbalances = [abs(fast - slow) for fast in range(expected + 1)
+        for slow in [expected - fast] if fast <= fast_only + both and slow <= slow_only + both]
     for seed in range(20):
         selected = _balanced_sample(candidates, desired, random.Random(seed))
         assert len(selected) == expected
         assert len({row[0] for row, _ in selected}) == expected
-        assert abs(sum(sign == -1 for _, sign in selected) - sum(sign == 1 for _, sign in selected)) <= 1
+        assert abs(sum(sign == -1 for _, sign in selected) - sum(sign == 1 for _, sign in selected)) == min(feasible_imbalances)
         assert all(sign in row[1] for row, sign in selected)
         tail_selected = _balanced_sample(pool, desired, random.Random(seed))
         assert len(tail_selected) == expected
-        assert abs(sum(sign == -1 for _, sign in tail_selected) - sum(sign == 1 for _, sign in tail_selected)) <= 1
+        assert abs(sum(sign == -1 for _, sign in tail_selected) - sum(sign == 1 for _, sign in tail_selected)) == min(feasible_imbalances)
         assert all(sign in row[1] for row, sign in tail_selected)
 
 
 @requires_native
-@pytest.mark.parametrize("song,level,eligible,selected", [(82, 26, 97, 16), (431, 28, 51, 43)])
+@pytest.mark.parametrize("song,level,eligible,selected", [(82, 26, 97, 6), (431, 28, 51, 6)])
 @pytest.mark.parametrize("offset", [45, 55])
 def test_real_chart_new_hold_policy_keeps_raw_chords_non_taps_and_native_receipts(tmp_path, song, level, eligible, selected, offset):
     path = ROOT / f"resource/charts/bestdori/{song}/expert.json"
@@ -538,6 +597,8 @@ def test_real_chart_new_hold_policy_keeps_raw_chords_non_taps_and_native_receipt
         shifted, report = plan(baseline, options=ENABLED | {"native_random_great_offset_ms": offset},
             run_id=str(seed), level=level, total_judgements=total, ordinary_single_note_indices=ordinary, safety_context=context)
         assert report["eligible"] == eligible and report["selected"] == selected
+        assert report['selection_pool'] == selected and report['selected_before_preferred_tail'] == 0
+        assert report['shortfall'] == report['desired'] - selected
         assert abs(report["fast"] - report["slow"]) <= 1
         assert all(a == b for a, b in zip(baseline, shifted) if a["kind"] != "tap")
         if song == 431:
@@ -589,9 +650,9 @@ def test_default_great_offset_60_keeps_explicit_legacy_45_and_profile_defaults(t
 
 @requires_native
 @pytest.mark.parametrize("offset", [45, 60])
-def test_306_selected_random_keys_keep_requested_offset_and_source_identity(offset):
+def test_selected_tail_random_keys_keep_requested_offset_and_source_identity(offset):
     from agent.realtime.native_random_great import build_random_great_feedback_plan
-    path = ROOT / "resource/charts/bestdori/306/expert.json"
+    path = ROOT / "resource/charts/bestdori/431/expert.json"
     original = native_engine.compile_chart(path).compile_actions({})
     ordinary, total = chart_random_great_inputs(path)
     shifted, report = plan_random_great(original, options=ENABLED | {"native_random_great_offset_ms": offset},
